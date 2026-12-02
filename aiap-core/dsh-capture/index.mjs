@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { bindOwnerIngress } from './owner-ingress.mjs';
@@ -26,10 +26,10 @@ function readSessions(file) {
   return new Set(values);
 }
 
-function saveSessions(file, sessions) {
+function savePrivateJson(file, value) {
   const temporary = file + '.' + randomUUID();
   try {
-    writeFileSync(temporary, JSON.stringify([...sessions]) + '\n', { flag: 'wx', mode: 0o600 });
+    writeFileSync(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
     renameSync(temporary, file);
   } finally {
     try {
@@ -47,57 +47,117 @@ export function apply(ctx, config) {
     throw new Error('Configure absolute paths for AIAP capture.');
   }
   const logger = ctx.logger('aiap-capture');
+  // One bounded snapshot for the most recently observed event on this host.
+  function report(status, sessionId, details = {}) {
+    try {
+      savePrivateJson(preferencesFile + '.status.json', {
+        time: new Date().toISOString(), status, sessionId, ...details,
+      });
+    } catch {
+      logger.warn('AIAP could not save capture diagnostics.');
+    }
+  }
   let enabledSessions;
   try {
     enabledSessions = readSessions(preferencesFile);
   } catch {
+    report('preferences-unavailable');
     logger.warn('AIAP automatic capture is inactive because session preferences could not be read.');
     return;
   }
   const ingress = bindOwnerIngress(ctx.sessionController);
   if (!ingress) {
+    report('unsupported-host');
     logger.warn('AIAP automatic capture is inactive on this DSH host version.');
     return;
   }
+  report('ready');
   const turns = new Map();
   const running = new Map();
 
-  function submit(sessionId, message) {
+  const firstSources = new Map();
+  const firstPrefix = 'AIAP 依据一：';
+  const secondPrefix = 'AIAP 依据二：';
+  function submit(sessionId, message, first) {
     if (running.size >= 4 || running.has(sessionId)) {
+      report('busy', sessionId);
       logger.warn('AIAP skipped an automatic proposal because capture is busy.');
       return;
     }
-    const child = spawn(python, ['-m', 'aiap_core', '--data-dir', dataDir,
-      'capture-owner-observation', '--credential-file', credentialFile, '--space', 'space:general'],
-      { stdio: ['pipe', 'ignore', 'ignore'], timeout: 10000, killSignal: 'SIGKILL', windowsHide: true });
+    let command = 'capture-owner-observation';
+    const options = ['--credential-file', credentialFile, '--space', 'space:general'];
+    const text = message.content[0].text;
+    let input = JSON.stringify({ session_id: sessionId, message_id: message.id, text });
+    if (first) {
+      const eventId = id => createHash('sha256').update(JSON.stringify([sessionId, id])).digest('hex');
+      command = 'capture-session';
+      const refs = [eventId(first.id), eventId(message.id)];
+      options.push('--event-id', refs[0], '--event-id', refs[1], '--capture-id',
+        createHash('sha256').update(JSON.stringify(refs)).digest('hex'));
+      input = first.text + '\n' + text.trim().slice(secondPrefix.length).trim();
+    }
+    const child = spawn(python, ['-m', 'aiap_core', '--data-dir', dataDir, command, ...options],
+      { stdio: ['pipe', 'pipe', 'ignore'], timeout: 10000, killSignal: 'SIGKILL', windowsHide: true });
     running.set(sessionId, child);
+    let output = '';
+    let oversized = false;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      if (oversized) return;
+      oversized = output.length + chunk.length > 32768;
+      output = oversized ? '' : output + chunk;
+    });
     child.on('close', code => {
       if (running.get(sessionId) === child) running.delete(sessionId);
-      if (code !== 0 && !child.killed) logger.warn('AIAP automatic capture did not complete.');
+      if (!enabledSessions.has(sessionId)) return;
+      if (code !== 0) return report('core-failed', sessionId);
+      try {
+        const result = JSON.parse(output);
+        const statuses = ['proposed', 'accepted', 'rejected', 'invalidated', 'duplicate',
+          'review-revision', 'insufficient-information'];
+        if (!statuses.includes(result.status)) throw new Error('Invalid status');
+        const details = {};
+        if (/^aiap:state-delta:[a-f0-9-]{36}$/.test(result.delta_id)) details.delta_id = result.delta_id;
+        if (['unsupported-preference-statement', 'automatic-preference-only', 'same-active-memory',
+          'same-pending-source', 'same-pending-candidate', 'shared-terms-compare-before-submitting',
+          'missing-source-reference', 'source-reference-reused-with-different-candidate'].includes(result.reason)) {
+          details.reason = result.reason;
+        }
+        if (first && firstSources.get(sessionId) === first && result.delta_id && ['accepted', 'proposed'].includes(result.status)) {
+          firstSources.delete(sessionId);
+        }
+        report(result.status, sessionId, details);
+      } catch {
+        report('invalid-core-response', sessionId);
+      }
     });
     child.on('error', () => child.stdin.destroy());
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ session_id: sessionId, message_id: message.id, text: message.content[0].text }));
+    child.stdin.end(input);
   }
 
   function updatePreference(sessionId, enabled) {
-    if (enabledSessions.has(sessionId) === enabled) return;
+    if (enabledSessions.has(sessionId) === enabled) return report(enabled ? 'enabled' : 'disabled', sessionId);
     if (enabled && enabledSessions.size >= sessionLimit) {
+      report('session-limit', sessionId);
       logger.warn('AIAP automatic capture reached its session limit.');
       return;
     }
     const next = new Set(enabledSessions);
     if (enabled) next.add(sessionId);
     else {
+      firstSources.delete(sessionId);
       next.delete(sessionId);
       enabledSessions.delete(sessionId);
       running.get(sessionId)?.kill();
     }
     try {
-      saveSessions(preferencesFile, next);
+      savePrivateJson(preferencesFile, [...next]);
       enabledSessions = next;
+      report(enabled ? 'enabled' : 'disabled', sessionId);
       logger.info(enabled ? 'AIAP automatic capture enabled for a session.' : 'AIAP automatic capture disabled for a session.');
     } catch {
+      report('preferences-write-failed', sessionId);
       logger.warn('AIAP could not save the automatic capture preference.');
     }
   }
@@ -105,9 +165,10 @@ export function apply(ctx, config) {
   ctx.effect(() => () => {
     ingress.dispose();
     for (const child of running.values()) child.kill();
+    firstSources.clear();
     turns.clear();
   });
-  ctx.on('session/disposed', session => turns.delete(session));
+  ctx.on('session/disposed', session => { turns.delete(session); firstSources.delete(session.id); });
   ctx.on('session/event', (session, event) => {
     if (!validId(session.id)) return;
     if (event.type === 'turn/start') {
@@ -122,7 +183,7 @@ export function apply(ctx, config) {
       current.directMessages++;
       const block = message.content?.[0];
       if (!validId(message.id) || message.content.length !== 1 || block?.type !== 'text'
-          || !ingress.consume(session.id, message.source, block.text)) return;
+          || !ingress.consume(session.id, message.source, block.text)) return report('unverified-message', session.id);
       const command = block.text.trim();
       if (command === enableCommand || command === disableCommand) {
         // Disable immediately when the observed Owner message arrives.
@@ -130,15 +191,32 @@ export function apply(ctx, config) {
         else if (current.directMessages === 1) current.enable = true;
       } else if (current.directMessages === 1 && enabledSessions.has(session.id) && command && block.text.length <= 400) {
         current.message = message;
+      } else if (!enabledSessions.has(session.id)) {
+        report('session-off', session.id);
       }
       return;
     }
     if (event.type === 'turn/end') {
       turns.delete(session);
-      if (event.data.turn !== current.turn || event.data.reason?.kind !== 'completed'
-          || current.directMessages !== 1) return;
+      if (event.data.turn !== current.turn || event.data.reason?.kind !== 'completed') return report('incomplete-turn', session.id);
+      if (current.directMessages !== 1) return report('message-count', session.id);
       if (current.enable) updatePreference(session.id, true);
-      if (current.message && enabledSessions.has(session.id)) submit(session.id, current.message);
+      if (!current.message || !enabledSessions.has(session.id)) return;
+      const value = current.message.content[0].text.trim();
+      if (value.startsWith(firstPrefix)) {
+        const text = value.slice(firstPrefix.length).trim();
+        firstSources.delete(session.id);
+        if (!text) return report('empty-source', session.id);
+        firstSources.set(session.id, {id: current.message.id, text});
+        return report('first-source-selected', session.id);
+      }
+      if (value.startsWith(secondPrefix)) {
+        const first = firstSources.get(session.id);
+        if (!value.slice(secondPrefix.length).trim()) return report('empty-source', session.id);
+        if (!first || first.id === current.message.id) return report('first-source-required', session.id);
+        return submit(session.id, current.message, first);
+      }
+      submit(session.id, current.message);
     }
   });
 }

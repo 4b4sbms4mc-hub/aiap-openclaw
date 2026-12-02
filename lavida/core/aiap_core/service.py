@@ -315,6 +315,7 @@ class Service:
             g=self._grant(c,token);scopes=json.loads(g['scopes'])
             result = {'avatar_id':g['avatar'],'subject_ref':g['subject'],'role':g['role'],'runtime_ref':g['runtime'],'session_ref':g['session'],'auth_evidence_ref':g['id'],'purpose':g['purpose'],'space_refs':scopes,'scopes':[self._scope(c,g,s) for s in scopes],'issued_at':g['issued'],'expires_at':g['expires'],'actions':json.loads(g['actions']),'retrieval':('scoped-hybrid-cosine' if self.semantic and set(scopes)<=self.semantic.scopes else lexical.METHOD)}
             result['confirmed_relations'] = 'grant-shared-v1'
+            result['confirmed_relation_excerpt'] = True
             result['memory_browse'] = 'cursor-v1'
             result['proposal_admission'] = 'checked-v1'
             result['proposal_revision'] = True
@@ -905,10 +906,10 @@ class Service:
 
     def confirmed_relations(self, token, body):
         from .relation_store import neighbors
-        exact(body, ['space_ref', 'purpose', 'memory_id'], ['after', 'limit'])
+        exact(body, ['space_ref', 'purpose', 'memory_id'], ['after', 'limit', 'include_excerpt'])
         require(isinstance(body['purpose'], str) and body['purpose'])
         page = neighbors(self, token, body['space_ref'], body['memory_id'], body.get('after', ''),
-                         body.get('limit', 20), purpose=body['purpose'])
+                         body.get('limit', 20), purpose=body['purpose'], include_excerpt=body.get('include_excerpt', False))
         return {**page, 'space_ref': body['space_ref'], 'anchor': {'memory_id': body['memory_id']}}
 
     def related_memories(self, token, body, *, similar=False):

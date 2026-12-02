@@ -111,6 +111,10 @@ class MemoryAdmissionTests(unittest.IsolatedAsyncioTestCase):
         set_sharing(self.core, self.owner, 'space:general', pin, grant, share=True)
         shared = await self.call('aiap_memory_relations', memory_id=first, mode='confirmed')
         self.assertEqual([e['relation_id'] for e in shared['relations']], [pin])
+        self.assertNotIn('neighbor', shared['relations'][0])
+        excerpts = await self.call('aiap_memory_relations', memory_id=first, mode='confirmed', include_excerpt=True)
+        self.assertEqual(excerpts['relations'][0]['neighbor']['memory_id'], second)
+        self.assertIn('except incident', excerpts['relations'][0]['neighbor']['excerpt'])
         with self.assertRaises(ToolError):
             await self.call('aiap_memory_relations', memory_id=first, after=pin)
         before = self.core.db.read_bytes()

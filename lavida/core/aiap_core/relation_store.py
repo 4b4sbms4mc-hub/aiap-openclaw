@@ -136,7 +136,8 @@ def list_shares(service, token, space, relation_id, after='', limit=20):
                 'next_after': shares[limit - 1]['grant_id'] if len(shares) > limit else None}
 
 
-def neighbors(service, token, space, memory_id, after='', limit=20, *, purpose=None, revised_only=False):
+def neighbors(service, token, space, memory_id, after='', limit=20, *, purpose=None, revised_only=False, include_excerpt=False):
+    require(type(include_excerpt) is bool and (not include_excerpt or purpose is not None))
     require(type(revised_only) is bool and (not revised_only or purpose is None))
     require(purpose is None or (isinstance(purpose, str) and 0 < len(purpose) <= 200))
     require((revised_only and memory_id is None) or (isinstance(memory_id, str) and 0 < len(memory_id) <= 200))
@@ -190,6 +191,11 @@ def neighbors(service, token, space, memory_id, after='', limit=20, *, purpose=N
                             continue
                         visible = edge if purpose is None else {field: edge[field] for field in ('kind', 'from', 'to')}
                         item = {'relation_id': key, **visible}
+                        if include_excerpt:
+                            other = end if src == memory_id else start
+                            content = other['content']
+                            item['neighbor'] = {'memory_id': other['memory_id'], 'revision': other['revision'],
+                                                'excerpt': content[:400], 'truncated': len(content) > 400}
                         if revised_only:
                             item['current_endpoints'] = {
                                 direction: {'revision': record['revision'], 'level': record['level']}

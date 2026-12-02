@@ -167,6 +167,14 @@ with tempfile.TemporaryDirectory(prefix='aiap-owner-web.') as name:
             if pending: break
             time.sleep(.15)
         assert len(pending)==1, (len(model_queries),len(pending))
+        status_file = root/'capture-preferences.json.status.json'
+        for _ in range(80):
+            status = json.loads(status_file.read_text())
+            if status['status'] == 'proposed': break
+            time.sleep(.1)
+        assert status['delta_id'] == pending[0]['delta_id'] and status['sessionId'] == allowed
+        assert set(status) == {'status', 'time', 'sessionId', 'delta_id'}
+        assert status_file.stat().st_mode & 0o077 == 0
         result=core.review(owner,pending[0]['delta_id'],changes=True)
         assert result['changes'][0]['proposed_text']==request['content'][0]['text']
         assert result['approval_check']['status']=='ready'
@@ -174,13 +182,44 @@ with tempfile.TemporaryDirectory(prefix='aiap-owner-web.') as name:
         time.sleep(.5)
         assert len(core.pending_proposals(owner,trigger='host-observation')['proposals'])==1
         assert any(input_ and any('简洁的格式写周报' in str(m.get('content')) for m in input_) for input_ in model_queries)
-        send(prompt('aiap-opt-out', '关闭 AIAP 自动提案'), 4)
+        send(prompt('aiap-non-preference', '今天是星期几？'), 4)
+        for _ in range(80):
+            status = json.loads(status_file.read_text())
+            if status.get('reason') == 'unsupported-preference-statement': break
+            time.sleep(.1)
+        assert status.get('reason') == 'unsupported-preference-statement', status
+        assert 'delta_id' not in status
+        def wait_status(expected):
+            for _ in range(100):
+                status = json.loads(status_file.read_text())
+                if status['status'] == expected:
+                    return status
+                time.sleep(.1)
+            raise AssertionError((expected, status['status']))
+
+        first_text = '候选版包含 Core 1.1.0rc1 安装包。'
+        second_text = '候选版配套 Memory MCP 0.4.0rc1 安装包。'
+        send(prompt('aiap-missing-first', 'AIAP 依据二：' + second_text), 5)
+        wait_status('first-source-required')
+        send(prompt('aiap-source-one', 'AIAP 依据一：' + first_text), 6)
+        wait_status('first-source-selected')
+        send(prompt('aiap-source-two', 'AIAP 依据二：' + second_text), 7)
+        delta = wait_status('proposed')['delta_id']
+        change, = core.review(owner, delta, changes=True)['changes']
+        refs = change['proposal_source']['reported_event_refs']
+        assert len(set(refs)) == 2 and change['proposed_text'] == first_text + '\n' + second_text
+        child = core.decide(owner, delta, True)['objects'][0]['memory_id']
+        for ref in refs:
+            links = core.event_relations(owner, 'space:general', event_ref=ref)['relations']
+            assert [link['memory_id'] for link in links] == [child]
+        print('Two completed DSH Owner messages produced one approved M1 with two distinct event references.')
+        send(prompt('aiap-opt-out', '关闭 AIAP 自动提案'), 8)
         for _ in range(80):
             if json.loads((root/'capture-preferences.json').read_text()) == []:
                 break
             time.sleep(.15)
         assert json.loads((root/'capture-preferences.json').read_text()) == []
-        send(prompt('aiap-after-opt-out', '我通常把月报做成三列表格。'), 5)
+        send(prompt('aiap-after-opt-out', '我通常把月报做成三列表格。'), 9)
         time.sleep(.8)
         assert len(core.pending_proposals(owner, trigger='host-observation')['proposals']) == 1
         print('DSH owner capture: default off, unauthenticated activation denied, one pending proposal, replay deduplicated, and capture disabled.')

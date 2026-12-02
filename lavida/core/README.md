@@ -1,8 +1,8 @@
 
 
-## Local Core 1.1.0-rc.1
+## Local Core 1.1.0-rc.2
 
-This candidate pairs with Memory MCP 0.4.0rc1. It adds version-bound memory relationships, multi-event provenance, and grant-specific sharing. Back up the complete private Core directory to include relation files and grant assignments. Signed checkpoints and database-only restores omit the per-space graph files.
+This candidate pairs with Memory MCP 0.4.0rc2. It adds version-bound memory relationships, multi-event provenance, and grant-specific sharing. Back up the complete private Core directory to include relation files and grant assignments. Signed checkpoints and database-only restores omit the per-space graph files.
 
 ### Browse approved memories
 
