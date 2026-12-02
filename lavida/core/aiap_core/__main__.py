@@ -1,3 +1,4 @@
+import hashlib
 import argparse,json,os,re,stat,sys,uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -69,7 +70,7 @@ def _read_session_excerpt():
 
 
 def main():
-    ap=argparse.ArgumentParser(description='AIAP Core Service 1.0.0 — Wang Lu');ap.add_argument('--data-dir',default=os.environ.get('AIAP_DATA_DIR','./data'));sp=ap.add_subparsers(dest='command',required=True)
+    ap=argparse.ArgumentParser(description='AIAP Core Service 1.1.0rc1 — Wang Lu');ap.add_argument('--data-dir',default=os.environ.get('AIAP_DATA_DIR','./data'));sp=ap.add_subparsers(dest='command',required=True)
     sp.add_parser('init',help='Initialize once without overwriting an existing identity.')
     sv=sp.add_parser('serve');sv.add_argument('--host',default='127.0.0.1');sv.add_argument('--port',type=int,default=8042);sv.add_argument('--archive-interval',type=int,default=3600)
     g=sp.add_parser('grant');g.add_argument('--spaces',nargs='+',required=True);g.add_argument('--purpose',required=True);g.add_argument('--runtime',required=True);g.add_argument('--role',choices=['adapter','owner'],default='adapter');g.add_argument('--days',type=int,default=7);g.add_argument('--output',required=True)
@@ -131,6 +132,7 @@ def main():
     capture.add_argument('--credential-file', required=True)
     capture.add_argument('--space', required=True)
     capture.add_argument('--preview', action='store_true', help='Validate input and show its scope without submitting it.')
+    capture.add_argument('--event-id', action='append', default=[], help='Opaque host event ID within this grant and space (repeat up to 16 times).')
     capture.add_argument('--capture-id', help='Reuse a caller-chosen ID to retry the same capture.')
     context = sp.add_parser('context', help='Compile a short-lived authorized view from local memories.')
     context.add_argument('--credential-file', required=True)
@@ -246,6 +248,51 @@ def main():
     pref_list.add_argument('--after', default='')
     pref_list.add_argument('--needs-review', action='store_true', help='Show confirmed preferences with revised or unavailable evidence.')
     pref_list.add_argument('--limit', type=int, default=20)
+    for name in ('preview-relation', 'confirm-relation'):
+        rel = sp.add_parser(name, help='Preview or confirm a local versioned relationship.')
+        for option in ('credential-file', 'space', 'from-id', 'to-id'):
+            rel.add_argument('--' + option, required=True)
+        for option in ('from-revision', 'to-revision'):
+            rel.add_argument('--' + option, type=int, required=True)
+        rel.add_argument('--kind', choices=('contains', 'applies', 'derived-from', 'related'), required=True)
+        if name == 'confirm-relation':
+            rel.add_argument('--preview-sha256', required=True)
+            rel.add_argument('--replaces', help='Withdraw the older confirmation of the same edge in this transaction.')
+    for name in ('share-relation', 'unshare-relation'):
+        sharing = sp.add_parser(name, help='Manage access to one confirmed relation for one adapter grant.')
+        for option in ('credential-file', 'space', 'relation-id', 'grant-id'):
+            sharing.add_argument('--' + option, required=True)
+    assignments = sp.add_parser('list-relation-shares', help='Inspect grant assignments for one confirmed relation.')
+    for option in ('credential-file', 'space', 'relation-id'):
+        assignments.add_argument('--' + option, required=True)
+    assignments.add_argument('--after', default='')
+    assignments.add_argument('--limit', type=int, default=20)
+    withdrawal = sp.add_parser('withdraw-relation', help='Remove one exact confirmed edge and all of its shares.')
+    for option in ('credential-file', 'space', 'relation-id'):
+        withdrawal.add_argument('--' + option, required=True)
+    related = sp.add_parser('list-relations', help='List current confirmed local relationships of one memory.')
+    related.add_argument('--memory-id', help='Omit with --revised-only to review the entire space.')
+    for option in ('credential-file', 'space'):
+        related.add_argument('--' + option, required=True)
+    related.add_argument('--limit', type=int, default=20)
+    related.add_argument('--after', default='')
+    related.add_argument('--revised-only', action='store_true', help='Review links between current records whose versions changed.')
+    relations = sp.add_parser('evidence-relations', help='Follow M1 evidence links to or from confirmed M2 preferences.')
+    relations.add_argument('--credential-file', required=True)
+    relations.add_argument('--space', required=True)
+    anchor = relations.add_mutually_exclusive_group(required=True)
+    anchor.add_argument('--preference-id')
+    anchor.add_argument('--memory-id')
+    relations.add_argument('--after', default='')
+    relations.add_argument('--limit', type=int, default=20)
+    origins = sp.add_parser('event-relations', help='Trace approved observed M1 records and their reported M0 source.')
+    origins.add_argument('--credential-file', required=True)
+    origins.add_argument('--space', required=True)
+    endpoint = origins.add_mutually_exclusive_group(required=True)
+    endpoint.add_argument('--memory-id')
+    endpoint.add_argument('--event-ref')
+    origins.add_argument('--after', default='')
+    origins.add_argument('--limit', type=int, default=20)
     pref_history = sp.add_parser('preference-history', help='Read earlier versions of one preference as Owner.')
     pref_history.add_argument('--credential-file', required=True)
     pref_history.add_argument('--space', required=True)
@@ -259,6 +306,7 @@ def main():
     history.add_argument('--credential-file', required=True)
     history.add_argument('--space', required=True)
     history.add_argument('--memory-id', required=True)
+    history.add_argument('--transitions', action='store_true', help='List level changes between retained revisions.')
     history_mode = history.add_mutually_exclusive_group()
     history_mode.add_argument('--revision', type=int, help='Read one revision instead of listing revisions.')
     history_mode.add_argument('--before', type=int, help='Continue from the previous page’s next_before value.')
@@ -408,7 +456,7 @@ def main():
         return
     local=getattr(args,'local',False)
     local_commands = ('list-memories', 'preflight-candidate', 'pending', *procedural_commands, 'capture-session', 'capture-owner-observation', 'context', 'context-ack', 'confirm-use',
-                      'summary', 'project-space', 'set-validity', 'compare-local-checkpoint', 'preference-candidates', 'review-preference-evidence', 'preview-preference', 'confirm-preference', 'withdraw-preference', 'recall-preferences', 'list-preferences', 'preference-history', 'preference-manifest', 'preview-preference-baseline', 'activate-preference-baseline', 'mirror-preview', 'mirror-refresh', 'mirror-show', 'mirror-review-sources', 'mirror-clear', 'history', 'grants', 'grant-reissue', 'audit',
+                      'summary', 'project-space', 'set-validity', 'compare-local-checkpoint', 'preference-candidates', 'review-preference-evidence', 'preview-preference', 'confirm-preference', 'withdraw-preference', 'recall-preferences', 'list-preferences', 'evidence-relations', 'event-relations', 'preview-relation', 'confirm-relation', 'share-relation', 'unshare-relation', 'withdraw-relation', 'list-relation-shares', 'list-relations', 'preference-history', 'preference-manifest', 'preview-preference-baseline', 'activate-preference-baseline', 'mirror-preview', 'mirror-refresh', 'mirror-show', 'mirror-review-sources', 'mirror-clear', 'history', 'grants', 'grant-reissue', 'audit',
                       'compact-core', 'compact-manifest', 'profile-summary',
                       'profile-summary-select', 'profile-summary-clear', *_LIFECYCLE_COMMANDS)
     s=Service(args.data_dir,enable_semantic=not local and args.command not in local_commands)
@@ -514,13 +562,32 @@ def main():
             capture_key = ['aiap-local-session-capture-v1', session['avatar_id'], session['auth_evidence_ref'],
                            args.space, args.capture_id]
             namespace = uuid.uuid5(uuid.NAMESPACE_URL, canonical(capture_key).decode('utf-8'))
+        require(len(args.event_id) <= 16, 'E_CAPTURE_ID')
+        event_refs = []
+        for event_id in set(args.event_id):
+            require(re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', event_id), 'E_CAPTURE_ID')
+            origin = ['x-aiap-local-source-event-v1', session['avatar_id'], session['auth_evidence_ref'],
+                      args.space, event_id]
+            event_refs.append('evidence:m0:' + hashlib.sha256(canonical(origin)).hexdigest())
+        event_refs.sort()
         excerpt = _read_session_excerpt()
         if args.preview:
             result = {'status': 'preview', 'space_ref': args.space, 'level': 'M1',
                       'source_type': 'observed', 'characters': len(excerpt)}
         else:
             draft = proposal(session, args.space, excerpt, level='M1', source_type='observed', id_namespace=namespace)
+            if event_refs:
+                change = draft['delta']['changes'][0]
+                change['candidate']['source']['source_ref'] = event_refs[0]
+                if len(event_refs) > 1:
+                    change['candidate']['source']['event_refs'] = event_refs
+                change['evidence'] = [{'source_ref': ref} for ref in event_refs]
+                draft['bindings'][0]['source_refs'] = event_refs
             result = s.propose(token, draft)
+        if len(event_refs) == 1:
+            result['event_ref'] = event_refs[0]
+        elif event_refs:
+            result['event_refs'] = event_refs
     elif args.command == 'context':
         token = _read_grant_token(args.credential_file)
         request = _search_request(args, s.session(token))
@@ -596,6 +663,35 @@ def main():
         result = s.activate_preference_baseline(_read_grant_token(args.credential_file), args.expected_sha256)
     elif args.command == 'preference-manifest':
         result = s.preference_manifest(_read_grant_token(args.credential_file), args.space)
+    elif args.command == 'confirm-relation':
+        from .relation_store import confirm
+        result = confirm(s, _read_grant_token(args.credential_file), args.space, args.kind, args.from_id,
+                         args.from_revision, args.to_id, args.to_revision, args.preview_sha256, replaces=args.replaces)
+    elif args.command in ('share-relation', 'unshare-relation'):
+        from .relation_store import set_sharing
+        result = set_sharing(s, _read_grant_token(args.credential_file), args.space, args.relation_id,
+                             args.grant_id, share=args.command == 'share-relation')
+    elif args.command == 'list-relation-shares':
+        from .relation_store import list_shares
+        result = list_shares(s, _read_grant_token(args.credential_file), args.space, args.relation_id,
+                             args.after, args.limit)
+    elif args.command == 'withdraw-relation':
+        from .relation_store import withdraw
+        result = withdraw(s, _read_grant_token(args.credential_file), args.space, args.relation_id)
+    elif args.command == 'list-relations':
+        from .relation_store import neighbors
+        result = neighbors(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.after, args.limit,
+                           revised_only=args.revised_only)
+    elif args.command == 'preview-relation':
+        result = s.preview_relation(_read_grant_token(args.credential_file), args.space, args.kind,
+                                    args.from_id, args.from_revision, args.to_id, args.to_revision)
+    elif args.command == 'event-relations':
+        result = s.event_relations(_read_grant_token(args.credential_file), args.space, memory_id=args.memory_id,
+                                   event_ref=args.event_ref, after=args.after, limit=args.limit)
+    elif args.command == 'evidence-relations':
+        result = s.evidence_relations(_read_grant_token(args.credential_file), args.space,
+                                      preference_id=args.preference_id, memory_id=args.memory_id,
+                                      limit=args.limit, after=args.after)
     elif args.command == 'preference-history':
         result = s.preference_history(_read_grant_token(args.credential_file), args.space, args.preference_id, limit=args.limit,
                                       check_evidence=args.check_evidence)
@@ -606,6 +702,10 @@ def main():
         result = s.recall_preferences(_read_grant_token(args.credential_file), args.space, args.condition, limit=args.limit, after=args.after)
     elif args.command == 'withdraw-preference':
         result = s.withdraw_preference(_read_grant_token(args.credential_file), args.space, args.preference_id)
+    elif args.command == 'history' and args.transitions:
+        require(args.revision is None, 'E_SCHEMA')
+        result = s.memory_transitions(_read_grant_token(args.credential_file), args.space, args.memory_id,
+                                      limit=args.limit, before=args.before)
     elif args.command == 'history':
         result = s.memory_history(_read_grant_token(args.credential_file), args.space, args.memory_id,
                                   revision=args.revision, before=args.before, limit=args.limit)

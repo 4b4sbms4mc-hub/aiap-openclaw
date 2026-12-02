@@ -367,6 +367,226 @@ class ServiceTests(unittest.TestCase):
         self.s.set_memory_validity(self.owner, space, evidence, 1, expires_at=self.now.isoformat())
         self.fault('E_NOT_FOUND', lambda: confirm(self.owner))
 
+    def test_relation_preview_version_direction_and_scope(self):
+        one = self.add('observed case', level='M1')
+        two = self.add('rule', level='M2')
+        work = 'space:work'
+        def preview(kind, left, right, revision=1, token=None):
+            return self.s.preview_relation(token or self.owner, work, kind, left, revision, right, 1)
+        before = self.s.db.read_bytes()
+        self.assertEqual(preview('related', one, two), preview('related', two, one))
+        self.assertEqual(preview('applies', one, two)['relation']['to']['memory_id'], two)
+        self.assertEqual(preview('contains', two, one)['relation']['to']['memory_id'], one)
+        self.fault('E_RELATION_LEVEL', lambda: preview('contains', one, two))
+        self.fault('E_VERSION_CONFLICT', lambda: preview('applies', one, two, 2))
+        self.fault('E_DENIED', lambda: preview('related', one, two, token=self.work))
+        self.assertEqual(before, self.s.db.read_bytes())
+        private = self.add('life', space='space:life', token=self.life)
+        self.fault('E_NOT_FOUND', lambda: preview('related', one, private))
+
+    def test_m1_derivation_from_multiple_m2_sources(self):
+        from aiap_core.relation_store import confirm, neighbors
+        space = 'space:work'
+        conclusion = self.add('Combined conclusion', level='M1')
+        parents = [self.add(text, level='M2') for text in ('First premise', 'Second premise')]
+        for parent in parents:
+            args = (space, 'derived-from', conclusion, 1, parent, 1)
+            pin = self.s.preview_relation(self.owner, *args)['preview_sha256']
+            confirm(self.s, self.owner, *args, pin)
+            reverse, = neighbors(self.s, self.owner, space, parent)['relations']
+            self.assertEqual((reverse['kind'], reverse['from']['memory_id'], reverse['to']['memory_id']),
+                             ('derived-from', conclusion, parent))
+            self.fault('E_RELATION_LEVEL', lambda: self.s.preview_relation(
+                self.owner, space, 'derived-from', parent, 1, conclusion, 1))
+        sources = neighbors(self.s, self.owner, space, conclusion)['relations']
+        self.assertCountEqual([edge['to']['memory_id'] for edge in sources], parents)
+
+    def test_local_relation_confirmation_and_current_neighbors(self):
+        from aiap_core.relation_store import confirm, neighbors
+        space = 'space:work'
+        left = self.add('release event', level='M1')
+        right = self.add('release rule', level='M2')
+        args = (space, 'related', left, 1, right, 1)
+        pin = self.s.preview_relation(self.owner, *args)['preview_sha256']
+        self.fault('E_VERSION_CONFLICT', lambda: confirm(self.s, self.owner, *args, '0' * 64))
+        self.fault('E_DENIED', lambda: confirm(self.s, self.work, *args, pin))
+        self.assertEqual(neighbors(self.s, self.owner, space, left)['relations'], [])
+        self.assertFalse(confirm(self.s, self.owner, *args, pin)['idempotent'])
+        self.assertTrue(confirm(self.s, self.owner, space, 'related', right, 1, left, 1, pin)['idempotent'])
+        fresh = Service(self.tmp.name, clock=lambda: self.now)
+        first = neighbors(fresh, self.owner, space, left)
+        self.assertEqual(first, neighbors(fresh, self.owner, space, right))
+        self.assertEqual(first['relations'][0]['relation_id'], pin)
+        self.fault('E_DENIED', lambda: neighbors(self.s, self.work, space, left))
+        self.s.set_memory_validity(self.owner, space, right, 1, expires_at=self.now.isoformat())
+        self.assertEqual(neighbors(self.s, self.owner, space, left)['relations'], [])
+        self.fault('E_NOT_FOUND', lambda: confirm(self.s, self.owner, *args, pin))
+
+    def test_review_relations_after_endpoint_revision(self):
+        from aiap_core.relation_store import confirm, neighbors, set_sharing, list_shares
+        space = 'space:work'
+        parent, child = self.add('Rule'), self.add('Event', level='M1')
+        args = (space, 'contains', parent, 1, child, 1)
+        pin = self.s.preview_relation(self.owner, *args)['preview_sha256']
+        confirm(self.s, self.owner, *args, pin)
+        grant = self.s.session(self.work)['auth_evidence_ref']
+        set_sharing(self.s, self.owner, space, pin, grant, share=True)
+        def review(anchor):
+            return neighbors(self.s, self.owner, space, anchor, revised_only=True)['relations']
+        self.assertEqual(review(parent), [])
+        old = self.s.memory_for_update(self.work, space, child, 1)
+        proposal = self.draft('Revised event', old=old)
+        self.s.decide(self.owner, self.s.propose(self.work, proposal)['delta_id'], True)
+        revised, = review(child)
+        self.assertEqual(review(parent), [revised])
+        self.assertEqual(review(None), [revised])
+        self.fault('E_SCHEMA', lambda: neighbors(self.s, self.owner, space, None))
+        self.assertEqual((revised['relation_id'], revised['to']['revision']), (pin, 1))
+        self.assertEqual(revised['current_endpoints'], {'from': {'revision': 1, 'level': 'M2'},
+                                                       'to': {'revision': 2, 'level': 'M1'}})
+        self.assertEqual(neighbors(self.s, self.owner, space, child)['relations'], [])
+        self.fault('E_DENIED', lambda: neighbors(self.s, self.work, space, child, revised_only=True))
+        # Confirm a second edge, then change the other endpoint so both need review.
+        second = (space, 'related', parent, 1, child, 2)
+        second_pin = self.s.preview_relation(self.owner, *second)['preview_sha256']
+        confirm(self.s, self.owner, *second, second_pin)
+        old_parent = self.s.memory_for_update(self.work, space, parent, 1)
+        update = self.s.propose(self.work, self.draft('Revised rule', old=old_parent))
+        self.s.decide(self.owner, update['delta_id'], True)
+        page = neighbors(self.s, self.owner, space, None, limit=1, revised_only=True)
+        rest = neighbors(self.s, self.owner, space, None, after=page['next_after'], limit=1, revised_only=True)
+        self.assertIsNone(rest['next_after'])
+        self.assertCountEqual([edge['relation_id'] for edge in page['relations'] + rest['relations']], [pin, second_pin])
+        updated = (space, 'contains', parent, 2, child, 2)
+        current_pin = self.s.preview_relation(self.owner, *updated)['preview_sha256']
+        self.fault('E_RELATION_MISMATCH', lambda: confirm(self.s, self.owner, *updated, current_pin, replaces=second_pin))
+        self.assertEqual(len(review(None)), 2)
+        graph = sqlite3.connect(next(Path(self.tmp.name).glob('relations-*.sqlite3')))
+        self.addCleanup(graph.close)
+        graph.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON edges BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            confirm(self.s, self.owner, *updated, current_pin, replaces=pin)
+        self.assertEqual(len(review(None)), 2)
+        self.assertEqual(list_shares(self.s, self.owner, space, pin)['shares'][0]['grant_id'], grant)
+        graph.execute('DROP TRIGGER fail_insert')
+        result = confirm(self.s, self.owner, *updated, current_pin, replaces=pin)
+        self.assertEqual(result['replaced_relation_id'], pin)
+        self.assertEqual(list_shares(self.s, self.owner, space, current_pin)['shares'], [])
+        self.assertEqual(graph.execute('SELECT COUNT(*) FROM shares WHERE edge_id=?', (pin,)).fetchone()[0], 0)
+        self.assertEqual([edge['relation_id'] for edge in review(None)], [second_pin])
+        self.assertEqual(neighbors(self.s, self.owner, space, child)['relations'][0]['relation_id'], current_pin)
+        self.s.set_memory_validity(self.owner, space, child, 2, expires_at=self.now.isoformat())
+        self.assertEqual(review(parent), [])
+
+    def test_withdraw_relation_removes_only_its_shares(self):
+        from aiap_core.relation_store import confirm, neighbors, set_sharing, withdraw
+        space = 'space:work'
+        parent = self.add('rule', level='M2')
+        child = self.add('example', level='M1')
+        grant = self.s.session(self.work)['auth_evidence_ref']
+        def add_edge(kind):
+            args = (space, kind, parent, 1, child, 1)
+            key = self.s.preview_relation(self.owner, *args)['preview_sha256']
+            confirm(self.s, self.owner, *args, key)
+            return key
+        keys = [add_edge(kind) for kind in ('related', 'contains')]
+        for key in keys:
+            set_sharing(self.s, self.owner, space, key, grant, share=True)
+        self.fault('E_DENIED', lambda: withdraw(self.s, self.work, space, keys[0]))
+        self.assertFalse(withdraw(self.s, self.owner, 'space:life', keys[0])['changed'])
+        self.assertTrue(withdraw(self.s, self.owner, space, keys[0])['changed'])
+        self.assertFalse(withdraw(self.s, self.owner, space, keys[0])['changed'])
+        self.assertEqual(add_edge('related'), keys[0])
+        for mid in [parent, child]:
+            edges = neighbors(self.s, self.work, space, mid, purpose='work-task')['relations']
+            self.assertEqual([edge['relation_id'] for edge in edges], keys[1:])
+            self.assertEqual(len(neighbors(self.s, self.owner, space, mid)['relations']), 2)
+
+    def test_owner_relation_share_inventory(self):
+        from aiap_core.relation_store import confirm, list_shares, set_sharing
+        space = 'space:work'
+        args = (space, 'related', self.add('example'), 1, self.add('second'), 1)
+        key = self.s.preview_relation(self.owner, *args)['preview_sha256']
+        confirm(self.s, self.owner, *args, key)
+        def inventory(**opts):
+            return list_shares(self.s, self.owner, space, key, **opts)
+        self.assertEqual(inventory()['shares'], [])
+        self.fault('E_DENIED', lambda: list_shares(self.s, self.work, space, key))
+        self.fault('E_NOT_FOUND', lambda: list_shares(self.s, self.owner, 'space:life', key))
+        old = self.s.issue_grant([space], 'review', 'fixture', days=1)['grant_id']
+        new = self.s.reissue_grant(old)['grant_id']
+        for grant in [old, new]:
+            set_sharing(self.s, self.owner, space, key, grant, share=True)
+        self.now += timedelta(days=2)
+        self.s.revoke_grant(new)
+        page = inventory(limit=1)
+        rest = inventory(after=page['next_after'])
+        self.assertIsNone(rest['next_after'])
+        self.assertEqual({s['grant_id']: s['grant_status'] for s in page['shares'] + rest['shares']},
+                         {old: 'expired', new: 'revoked'})
+        set_sharing(self.s, self.owner, space, key, old, share=False)
+        self.assertEqual(inventory()['shares'], [{'grant_id': new, 'grant_status': 'revoked'}])
+
+    def test_level_changes_follow_one_id_and_adjacent_revisions(self):
+        space = 'space:work'
+        mid = self.add('release', level='M1')
+        def timeline(**kwargs):
+            return self.s.memory_transitions(self.owner, space, mid, **kwargs)
+        self.assertEqual(timeline()['transitions'], [])
+        for revision, kind in enumerate(['promote', 'archive', 'reactivate'], 1):
+            draft = self.s.propose_lifecycle(self.owner, space, mid, revision, kind=kind, reason='owner review')
+            self.s.decide(self.owner, draft['delta_id'], True, allow_lifecycle=True)
+        changes = timeline()['transitions']
+        self.assertEqual([(r['from_level'], r['to_level']) for r in changes],
+                         [('M3', 'M1'), ('M2', 'M3'), ('M1', 'M2')])
+        self.assertTrue(all(r['from_revision'] + 1 == r['to_revision'] for r in changes))
+        page = timeline(limit=1)
+        self.assertEqual(page['transitions'] + timeline(before=page['next_before'])['transitions'], changes)
+        self.fault('E_DENIED', lambda: self.s.memory_transitions(self.work, space, mid))
+        self.fault('E_NOT_FOUND', lambda: self.s.memory_transitions(self.owner, 'space:life', mid))
+
+    def test_evidence_relations_in_both_directions(self):
+        space = 'space:work'
+        first = self.add('first observation', level='M1')
+        second = self.add('second observation', level='M1')
+        def confirm(statement, support, counter):
+            fields = dict(statement=statement, condition='Release', runtimes=['test-work'],
+                          supporting=support, counterexamples=counter)
+            pin = self.s.preview_preference(self.owner, space, **fields)['preview_sha256']
+            return self.s.confirm_preference(self.owner, space, pin, **fields)['preference_id']
+        pref = confirm('Run preflight', [first, second], [second])
+        other = confirm('Review rollback', [second], [])
+        def page(**kwargs):
+            return self.s.evidence_relations(self.owner, space, **kwargs)
+        before = self.s.db.read_bytes()
+        forward = page(preference_id=pref)
+        self.assertEqual([e['memory_id'] for e in forward['relations']], sorted([first, second]))
+        for anchor, cursor_key in [({'memory_id': second}, 'preference_id'), ({'preference_id': pref}, 'memory_id')]:
+            one = page(**anchor, limit=1)
+            two = page(**anchor, after=one['next_after'], limit=1)
+            self.assertEqual(one['next_after'], one['relations'][0][cursor_key])
+            self.assertIsNone(two['next_after'])
+            self.assertEqual(one['relations'] + two['relations'], page(**anchor)['relations'])
+        reverse = page(memory_id=second)['relations']
+        self.assertEqual({edge['preference_id'] for edge in reverse}, {pref, other})
+        edge, = [edge for edge in reverse if edge['preference_id'] == pref]
+        self.assertIn(edge, forward['relations'])
+        self.assertEqual(edge['roles'], ['supporting', 'counterexample'])
+        self.assertEqual(self.s.db.read_bytes(), before)
+        self.fault('E_DENIED', lambda: self.s.evidence_relations(self.work, space, memory_id=second))
+        for anchor in ({'memory_id': second}, {'preference_id': pref}):
+            self.fault('E_NOT_FOUND', lambda: self.s.evidence_relations(self.owner, 'space:life', **anchor))
+        old = self.s.memory_for_update(self.work, space, second, 1)
+        delta = self.s.propose(self.work, self.draft('revised observation', old=old))
+        self.s.decide(self.owner, delta['delta_id'], True)
+        for edge in page(memory_id=second)['relations']:
+            self.assertEqual((edge['confirmed_revision'], edge['current_revision'], edge['state']), (1, 2, 'revised'))
+        self.s.withdraw_preference(self.owner, space, other)
+        self.assertEqual([e['preference_id'] for e in page(memory_id=second)['relations']], [pref])
+        self.s.set_memory_validity(self.owner, space, second, 2, expires_at=self.now.isoformat())
+        self.assertEqual([e['memory_id'] for e in page(preference_id=pref)['relations']], [first])
+        self.fault('E_NOT_FOUND', lambda: page(memory_id=second))
+
     def test_preference_history_checks_current_evidence_without_changing_recall(self):
         space = 'space:work'
         evidence = self.add('A single release', level='M1')
@@ -1559,6 +1779,36 @@ class HTTPTests(ServiceTests):
         with self.assertRaisesRegex(RuntimeError,'403'):self.client.call('/v1/deltas/decide',{'delta_id':r['delta_id'],'approve':True})
         owner=Client(self.base,self.owner);self.assertEqual(owner.call('/v1/deltas/review',{'delta_id':r['delta_id']})['status'],'proposed');owner.call('/v1/deltas/decide',{'delta_id':r['delta_id'],'approve':True})
         self.assertEqual(self.client.call('/v1/search',{'space_refs':['space:work'],'purpose':'work-task','query':'HTTP'})['count'],1)
+    def test_http_confirmed_relation_requires_individual_grant_sharing(self):
+        from aiap_core.relation_store import confirm, set_sharing
+        work = 'space:work'
+        one = self.add('example', level='M1')
+        two = self.add('rule', level='M2')
+        args = (work, 'contains', two, 1, one, 1)
+        pin = self.s.preview_relation(self.owner, *args)['preview_sha256']
+        confirm(self.s, self.owner, *args, pin)
+        grant = self.s.session(self.work)['auth_evidence_ref']
+        path = '/v1/memories/confirmed-relations'
+        body = {'space_ref': work, 'purpose': 'work-task', 'memory_id': one}
+        self.assertEqual(self.client.call(path, body)['relations'], [])
+        self.fault('E_DENIED', lambda: set_sharing(self.s, self.work, work, pin, grant, share=True))
+        self.assertTrue(set_sharing(self.s, self.owner, work, pin, grant, share=True)['changed'])
+        self.assertFalse(set_sharing(self.s, self.owner, work, pin, grant, share=True)['changed'])
+        first = self.client.call(path, body)
+        self.assertEqual(first['relations'], self.client.call(path, {**body, 'memory_id': two})['relations'])
+        edge, = first['relations']
+        self.assertEqual(set(edge), {'relation_id', 'from', 'to', 'kind'})
+        self.assertEqual((edge['from']['memory_id'], edge['to']['memory_id']), (two, one))
+        with self.assertRaisesRegex(RuntimeError, 'E_DENIED'):
+            self.client.call(path, {**body, 'purpose': 'another'})
+        next_grant = self.s.reissue_grant(grant)
+        self.assertEqual(Client(self.base, next_grant['token']).call(path, body)['relations'], [])
+        set_sharing(self.s, self.owner, work, pin, grant, share=False)
+        self.assertEqual(self.client.call(path, body)['relations'], [])
+        set_sharing(self.s, self.owner, work, pin, grant, share=True)
+        self.s.set_memory_validity(self.owner, work, two, 1, expires_at=self.now.isoformat())
+        self.assertEqual(self.client.call(path, body)['relations'], [])
+
     def test_http_list_memories(self):
         result = self.client.call('/v1/memories/list', {'space_ref': 'space:work', 'purpose': 'work-task'})
         self.assertEqual(result, {'space_ref': 'space:work', 'items': [], 'next_after': None})

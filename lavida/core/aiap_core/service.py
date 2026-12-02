@@ -314,6 +314,7 @@ class Service:
         with self.tx(read_only=True) as c:
             g=self._grant(c,token);scopes=json.loads(g['scopes'])
             result = {'avatar_id':g['avatar'],'subject_ref':g['subject'],'role':g['role'],'runtime_ref':g['runtime'],'session_ref':g['session'],'auth_evidence_ref':g['id'],'purpose':g['purpose'],'space_refs':scopes,'scopes':[self._scope(c,g,s) for s in scopes],'issued_at':g['issued'],'expires_at':g['expires'],'actions':json.loads(g['actions']),'retrieval':('scoped-hybrid-cosine' if self.semantic and set(scopes)<=self.semantic.scopes else lexical.METHOD)}
+            result['confirmed_relations'] = 'grant-shared-v1'
             result['memory_browse'] = 'cursor-v1'
             result['proposal_admission'] = 'checked-v1'
             result['proposal_revision'] = True
@@ -866,6 +867,13 @@ class Service:
             else:require(ch['operation']=='add' and b['base_revision']==0,'E_VERSION_CONFLICT',409)
             require(m['source']['source_type'] in ('explicit-user','observed','inferred','imported'),'E_OPERATION_UNSUPPORTED',422)
             require(m['source']['source_ref'] in b['source_refs'])
+            if 'event_refs' in m['source']:
+                refs = m['source']['event_refs']
+                require(isinstance(refs, list) and 2 <= len(refs) <= 16 and
+                        all(isinstance(ref, str) and re.fullmatch(r'evidence:m0:[0-9a-f]{64}', ref) for ref in refs))
+                require(m['source']['source_type'] == 'observed' and refs == sorted(set(refs))
+                        and refs[0] == m['source']['source_ref'] and refs == b['source_refs']
+                        and ch.get('evidence') == [{'source_ref': ref} for ref in refs])
             require(m['lifecycle']['policy_ref']=={'id':'lifecycle:default','version':1},'E_POLICY_VERSION',409)
             require(m['retention'].get('minimum_level') is None and m['retention'].get('inactive_after_days_override') is None,'E_OPERATION_UNSUPPORTED',422)
             prior = json.loads(old['body']) if old else None
@@ -894,6 +902,14 @@ class Service:
         require(trigger != 'host-observation' or not confirm_new, 'E_CONFIRMATION_REQUIRED', 409)
         return self._submit_proposal(token, body['envelope'], trigger=trigger,
                                      confirm_new=confirm_new)
+
+    def confirmed_relations(self, token, body):
+        from .relation_store import neighbors
+        exact(body, ['space_ref', 'purpose', 'memory_id'], ['after', 'limit'])
+        require(isinstance(body['purpose'], str) and body['purpose'])
+        page = neighbors(self, token, body['space_ref'], body['memory_id'], body.get('after', ''),
+                         body.get('limit', 20), purpose=body['purpose'])
+        return {**page, 'space_ref': body['space_ref'], 'anchor': {'memory_id': body['memory_id']}}
 
     def related_memories(self, token, body, *, similar=False):
         from .memory_links import related_memories
@@ -991,7 +1007,10 @@ class Service:
         draft['delta']['changes'][0].update(domain=LOCAL_LIFECYCLE_DOMAIN,
                                           candidate={**previous, 'level': target_level, 'status': 'candidate'})
         draft['delta']['extensions'] = {LOCAL_LIFECYCLE_EXTENSION: {'kind': kind, 'reason': reason.strip()}}
-        draft['bindings'][0]['source_refs'] = [previous['source']['source_ref']]
+        refs = previous['source'].get('event_refs', [previous['source']['source_ref']])
+        draft['bindings'][0]['source_refs'] = refs
+        if 'event_refs' in previous['source']:
+            draft['delta']['changes'][0]['evidence'] = [{'source_ref': ref} for ref in refs]
         return self.propose(token, draft, allow_lifecycle=True)
 
     def memory_for_update(self, token, space, memory_id, revision):
@@ -1484,6 +1503,128 @@ class Service:
                              'current_revision': revision, 'state': state})
         return statuses
 
+    def preview_relation(self, token, space, kind, from_id, from_revision, to_id, to_revision):
+        """Describe a version-bound relationship between ordinary memory records."""
+        with self.tx(read_only=True) as c:
+            return self._relation_preview(c, token, space, kind, from_id, from_revision, to_id, to_revision)
+
+    def _relation_preview(self, c, token, space, kind, from_id, from_revision, to_id, to_revision):
+        require(kind in ('contains', 'applies', 'derived-from', 'related'))
+        require(all(isinstance(mid, str) and 0 < len(mid) <= 200 for mid in (from_id, to_id)))
+        require(from_id != to_id and all(type(rev) is int and 1 <= rev < 2**63 for rev in (from_revision, to_revision)))
+        owner = self._grant(c, token)
+        self._allow(owner, [space], 'read', owner=True)
+        scope = self._scope(c, owner, space)
+        now = self.now()
+        endpoints = []
+        for mid, revision in ((from_id, from_revision), (to_id, to_revision)):
+            row = c.execute('SELECT body FROM memories WHERE avatar=? AND space=? AND id=?',
+                            (owner['avatar'], space, mid)).fetchone()
+            require(row is not None, 'E_NOT_FOUND', 404)
+            record = json.loads(row['body'])
+            require(record['scope'] == scope and record['level'] in ('M1', 'M2')
+                    and self._memory_validity(record, now) == 'current', 'E_NOT_FOUND', 404)
+            require(record['revision'] == revision, 'E_VERSION_CONFLICT', 409)
+            endpoints.append({'memory_id': mid, 'revision': revision, 'level': record['level']})
+        if kind == 'related':
+            endpoints.sort(key=lambda endpoint: endpoint['memory_id'])
+        else:
+            levels = tuple(endpoint['level'] for endpoint in endpoints)
+            require(levels == {'contains': ('M2', 'M1'), 'applies': ('M1', 'M2'), 'derived-from': ('M1', 'M2')}[kind],
+                    'E_RELATION_LEVEL', 422)
+        relation = {'avatar_id': owner['avatar'], 'scope': scope, 'kind': kind,
+                    'from': endpoints[0], 'to': endpoints[1]}
+        return {'status': 'preview', 'relation': relation, 'preview_sha256': digest(relation)}
+
+
+    def event_relations(self, token, space, *, memory_id=None, event_ref=None, after='', limit=20):
+        """Follow host-reported event identifiers on current, approved observations."""
+        require((memory_id is None) != (event_ref is None))
+        require(type(limit) is int and 1 <= limit <= 100 and isinstance(after, str) and len(after) <= 200)
+        with self.tx(read_only=True) as c:
+            owner = self._grant(c, token)
+            self._allow(owner, [space], 'read', owner=True)
+            scope = self._scope(c, owner, space)
+            pattern = r'evidence:m0:[0-9a-f]{64}'
+            if memory_id is not None:
+                require(not after or re.fullmatch(pattern, after))
+                require(isinstance(memory_id, str) and 0 < len(memory_id) <= 200)
+                row = c.execute('SELECT body FROM memories WHERE avatar=? AND space=? AND id=?',
+                                (owner['avatar'], space, memory_id)).fetchone()
+                require(row is not None, 'E_NOT_FOUND', 404)
+                record = json.loads(row[0])
+                require(record['scope'] == scope and record['level'] == 'M1'
+                        and self._memory_validity(record, self.now()) == 'current', 'E_NOT_FOUND', 404)
+                source = record['source']
+                refs = source.get('event_refs', [source['source_ref']])
+                links = [{'memory_id': memory_id, 'revision': record['revision'], 'event_ref': ref}
+                         for ref in refs if source['source_type'] == 'observed' and re.fullmatch(pattern, ref)
+                         and ref > after]
+                return {'relations': links[:limit],
+                        'next_after': links[limit - 1]['event_ref'] if len(links) > limit else None}
+            require(isinstance(event_ref, str) and re.fullmatch(pattern, event_ref))
+            rows = c.execute("""SELECT id, body FROM memories WHERE avatar=? AND space=? AND id>?
+                AND (json_extract(body, '$.source.source_ref')=? OR EXISTS
+                    (SELECT 1 FROM json_each(body, '$.source.event_refs') WHERE value=?))
+                AND json_extract(body, '$.source.source_type')='observed'
+                AND json_extract(body, '$.level')='M1' ORDER BY id""", (owner['avatar'], space, after, event_ref, event_ref))
+            links = []
+            now = self.now()
+            for mid, body in rows:
+                record = json.loads(body)
+                if record['scope'] == scope and self._memory_validity(record, now) == 'current':
+                    links.append({'memory_id': mid, 'revision': record['revision'], 'event_ref': event_ref})
+                    if len(links) > limit:
+                        break
+            return {'relations': links[:limit],
+                    'next_after': links[limit - 1]['memory_id'] if len(links) > limit else None}
+
+    def evidence_relations(self, token, space, *, preference_id=None, memory_id=None, after='', limit=20):
+        """Read one page of live M1–M2 links from the existing confirmed evidence references."""
+        require((preference_id is None) != (memory_id is None))
+        require(type(limit) is int and 1 <= limit <= 100 and isinstance(after, str) and len(after) <= 200)
+        with self.tx(read_only=True) as c:
+            owner = self._grant(c, token)
+            self._allow(owner, [space], 'read', owner=True)
+            scope = self._scope(c, owner, space)
+            self._verify_preference_space(c, owner['avatar'], scope)
+            now = self.now()
+            links = []
+            if preference_id is not None:
+                pref = self._owner_preference(c, owner, space, preference_id)
+                require(pref['scope'] == scope and pref['status'] == 'confirmed', 'E_NOT_FOUND', 404)
+                refs = sorted(pref['evidence_refs'], key=lambda ref: ref['memory_id'])
+                statuses = self._m1_evidence_status(c, owner, space, scope, refs, now)
+                for ref, status in zip(refs, statuses):
+                    if status['state'] != 'unavailable' and ref['memory_id'] > after:
+                        links.append({**status, 'roles': ref['roles'], 'preference_id': preference_id})
+                cursor_field = 'memory_id'
+            else:
+                require(isinstance(memory_id, str) and 0 < len(memory_id) <= 200)
+                require(not after or re.fullmatch(r'preference:[0-9a-f]{64}', after))
+                # Also authorize the starting node when it has no incident edges.
+                source = self._preference_sources(c, owner, space, [memory_id])
+                revision = source['sources'][0]['observations'][0]['revision']
+                rows = c.execute("""SELECT p.key, p.value, ref.value FROM meta AS p,
+                    json_each(p.value, '$.evidence_refs') AS ref
+                    WHERE p.key GLOB 'preference:*' AND p.key > ?
+                    AND json_extract(p.value, '$.avatar_id')=? AND json_extract(p.value, '$.space_ref')=?
+                    AND json_extract(p.value, '$.status')='confirmed'
+                    AND json_extract(ref.value, '$.memory_id')=? ORDER BY p.key""",
+                    (after, owner['avatar'], space, memory_id))
+                for key, value, reference in rows:
+                    if json.loads(value)['scope'] != scope:
+                        continue
+                    ref = json.loads(reference)
+                    links.append({'memory_id': memory_id, 'confirmed_revision': ref['revision'],
+                                  'current_revision': revision, 'roles': ref['roles'], 'preference_id': key,
+                                  'state': 'current' if revision == ref['revision'] else 'revised'})
+                    if len(links) > limit:
+                        break
+                cursor_field = 'preference_id'
+            return {'relations': links[:limit],
+                    'next_after': links[limit - 1][cursor_field] if len(links) > limit else None}
+
     def list_preferences(self, token, space, *, after='', limit=20, needs_review=False):
         require(isinstance(after, str) and (after == '' or re.fullmatch(r'preference:[0-9a-f]{64}', after)))
         require(type(limit) is int and 1 <= limit <= 100)
@@ -1594,11 +1735,47 @@ class Service:
             groups.setdefault(source['source_ref'], []).append({
                 'memory_id': record['memory_id'], 'revision': record['revision'],
                 'source_type': source['source_type'], 'content': record['content'],
-                'origin_runtime': source.get('origin_runtime')})
+                'origin_runtime': source.get('origin_runtime'),
+                **({'event_refs': source['event_refs']} if 'event_refs' in source else {})})
             selected += 1
         require(selected == len(ids), 'E_NOT_FOUND', 404)
         return {'space_ref': space, 'record_count': selected, 'source_count': len(groups),
                 'sources': [{'source_ref': ref, 'observations': groups[ref]} for ref in sorted(groups)]}
+
+    def memory_transitions(self, token, space, memory_id, *, before=None, limit=20):
+        """Project level changes from adjacent retained revisions of the same scoped memory."""
+        require(isinstance(memory_id, str) and 0 < len(memory_id) <= 200)
+        require(type(limit) is int and 1 <= limit <= 100)
+        require(before is None or type(before) is int and 1 <= before < 2**63)
+        with self.tx(read_only=True) as c:
+            owner = self._grant(c, token)
+            self._allow(owner, [space], 'read', owner=True)
+            scope = self._scope(c, owner, space)
+            params = {'avatar': owner['avatar'], 'space': space, 'id': memory_id, 'before': before}
+            where = 'avatar=:avatar AND space=:space AND id=:id'
+            current = c.execute(f'SELECT body FROM memories WHERE {where}', params).fetchone()
+            require(current is not None and json.loads(current[0])['scope'] == scope, 'E_NOT_FOUND', 404)
+            rows = c.execute(f"""WITH versions AS (
+                SELECT revision, body FROM memories WHERE {where}
+                UNION ALL SELECT revision, body FROM history WHERE {where}
+            )
+            SELECT old.revision, new.revision, old.body, new.body FROM versions AS new
+            JOIN history AS old ON old.avatar=:avatar AND old.space=:space AND old.id=:id
+                AND old.revision=new.revision-1
+            WHERE (:before IS NULL OR new.revision < :before)
+                AND json_extract(old.body,'$.level') != json_extract(new.body,'$.level')
+            ORDER BY new.revision DESC""", params)
+            changes = []
+            for previous, revision, old_body, new_body in rows:
+                old, new = json.loads(old_body), json.loads(new_body)
+                if old['scope'] != scope or new['scope'] != scope:
+                    continue
+                changes.append({'from_revision': previous, 'from_level': old['level'],
+                                'to_revision': revision, 'to_level': new['level']})
+                if len(changes) > limit:
+                    break
+            return {'memory_id': memory_id, 'transitions': changes[:limit],
+                    'next_before': changes[limit - 1]['to_revision'] if len(changes) > limit else None}
 
     def memory_history(self, token, space, memory_id, *, revision=None, before=None, limit=20):
         require(isinstance(memory_id, str) and 0 < len(memory_id) <= 200)
@@ -1711,6 +1888,9 @@ class Service:
                     'proposal_source': {'runtime_ref': envelope['delta']['runtime_id'],
                                         'reported_reference': change['candidate']['source']['source_ref']},
                 }
+                event_refs = change['candidate']['source'].get('event_refs')
+                if event_refs:
+                    change_preview['proposal_source']['reported_event_refs'] = event_refs
                 if lifecycle is not None:
                     change_preview.update(current_level=current_memory['level'] if current_memory else None,
                                           proposed_level=change['candidate']['level'], transition_reason=lifecycle['reason'])
@@ -1883,7 +2063,7 @@ class Service:
                     self._audit(c, owner['avatar'], m['scope']['space_ref'], event, m['memory_id'], owner['id'])
                 else:
                     m['lifecycle']['last_verified'] = now
-                    m['source'] = {k:v for k,v in m['source'].items() if k in ('source_type','source_ref','origin_runtime','origin_device')}
+                    m['source'] = {k:v for k,v in m['source'].items() if k in ('source_type','source_ref','origin_runtime','origin_device','event_refs')}
                     m['source'].update(verified=False,signed=False,confirmation_ref=receipt)
                 # Confirmation is attestation of an owner-approved record, not verification of external evidence.
                 validate('memory-record',m)

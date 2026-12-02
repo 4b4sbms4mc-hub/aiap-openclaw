@@ -31,12 +31,15 @@ def _snapshot(service, connection, token, space, events):
     versions, event_numbers = _event_refs(events)
     sources = service._preference_sources(connection, owner, space, list(versions))
     grouped = [{'event': i + 1, 'observations': []} for i in range(len(events))]
+    source_events = {}
     for source in sources['sources']:
         observations = source['observations']
         number = event_numbers[observations[0]['memory_id']]
         for observation in observations:
             mid = observation['memory_id']
             require(event_numbers[mid] == number, 'E_MIRROR_EVENT_OVERLAP')
+            for ref in observation.get('event_refs', [source['source_ref']]):
+                require(source_events.setdefault(ref, number) == number, 'E_MIRROR_EVENT_OVERLAP')
             require(observation['revision'] == versions[mid], 'E_VERSION_CONFLICT', 409)
             grouped[number - 1]['observations'].append({**observation, 'source_ref': source['source_ref']})
     return {'avatar_id': owner['avatar'], 'scope': scope, 'events': grouped}

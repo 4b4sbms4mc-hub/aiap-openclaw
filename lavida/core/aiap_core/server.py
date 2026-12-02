@@ -13,7 +13,7 @@ class Server(ThreadingHTTPServer):
     daemon_threads=True
     def __init__(self,address,service):self.service=service;super().__init__(address,Handler)
 class Handler(BaseHTTPRequestHandler):
-    server_version='AIAP-Core/1.0.0'
+    server_version='AIAP-Core/1.1.0rc1'
     def setup(self):super().setup();self.connection.settimeout(10)
     def log_message(self,*args):pass
     def reply(self,status,data):
@@ -23,7 +23,7 @@ class Handler(BaseHTTPRequestHandler):
     def run_request(self):
         try:
             require(not self.headers.get('Origin'),'E_ORIGIN',403)
-            if self.command=='GET' and self.path=='/health':return self.reply(200,{'service':'aiap-core','version':'1.0.0','initialized':self.server.service.db.exists()})
+            if self.command=='GET' and self.path=='/health':return self.reply(200,{'service':'aiap-core','version':'1.1.0rc1','initialized':self.server.service.db.exists()})
             auth=self.headers.get('Authorization','');require(auth.startswith('Bearer '),'E_IDENTITY',401);token=auth[7:];s=self.server.service
             if self.command=='GET':
                 if self.path=='/v1/session':result=s.session(token)
@@ -38,6 +38,8 @@ class Handler(BaseHTTPRequestHandler):
                 body=json.loads(raw,object_pairs_hook=reject_duplicates,parse_constant=lambda _:(_ for _ in ()).throw(ValueError('nonfinite JSON')))
                 if self.path=='/v1/search':result=s.search(token,body)
                 elif self.path=='/v1/memories/relations':result=s.related_memories(token,body)
+                elif self.path=='/v1/memories/confirmed-relations':
+                    result = s.confirmed_relations(token, body)
                 elif self.path=='/v1/memories/similar':result=s.related_memories(token,body,similar=True)
                 elif self.path=='/v1/memories/list':result=s.list_memories(token,body)
                 elif self.path=='/v1/preferences/conditions':result=s.preference_conditions(token,body)

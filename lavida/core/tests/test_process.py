@@ -221,6 +221,63 @@ class ProcessTests(unittest.TestCase):
             bad_id = capture(excerpt.encode(), '--capture-id', 'a/path')
             self.assertNotEqual(bad_id.returncode, 0)
             self.assertEqual(bad_id.stdout.strip(), b'E_CAPTURE_ID')
+            event_preview = json.loads(capture(b'event sample', '--event-id', 'evt1', '--preview').stdout)
+            ref = event_preview['event_ref']
+            self.assertRegex(ref, r'^evidence:m0:[0-9a-f]{64}$')
+            self.assertNotEqual(ref, json.loads(capture(b'event sample', '--event-id', 'evt2', '--preview').stdout)['event_ref'])
+            expected_links = []
+            for n in range(2):
+                raw = capture(f'observation {n}'.encode(), '--event-id', 'evt1', '--capture-id', f'cap{n}')
+                item = json.loads(raw.stdout)
+                self.assertEqual(item['event_ref'], ref)
+                pending_links = service.event_relations(owner, 'space:work', event_ref=ref)['relations']
+                self.assertEqual(len(pending_links), n)
+                mid = service.decide(owner, item['delta_id'], True)['objects'][0]['memory_id']
+                link = {'memory_id': mid, 'event_ref': ref, 'revision': 1}
+                self.assertEqual(service.event_relations(owner, 'space:work', memory_id=mid)['relations'], [link])
+                expected_links.append(link)
+            self.assertEqual(service.event_relations(owner, 'space:life', event_ref=ref)['relations'], [])
+            page = service.event_relations(owner, 'space:work', event_ref=ref, limit=1)
+            following = service.event_relations(owner, 'space:work', event_ref=ref, after=page['next_after'])
+            self.assertCountEqual(page['relations'] + following['relations'], expected_links)
+            multi_args = ('--event-id', 'evt1', '--event-id', 'evt2', '--capture-id', 'multi')
+            submitted_multi = json.loads(capture(b'multi-source', *multi_args).stdout)
+            repeated_multi = json.loads(capture(b'multi-source', '--event-id', 'evt2', '--event-id', 'evt1',
+                                               '--event-id', 'evt2', '--capture-id', 'multi').stdout)
+            self.assertTrue(repeated_multi['idempotent'])
+            self.assertEqual(submitted_multi['event_refs'], repeated_multi['event_refs'])
+            review = service.review(owner, submitted_multi['delta_id'], changes=True)
+            self.assertEqual(review['changes'][0]['proposal_source']['reported_event_refs'], submitted_multi['event_refs'])
+            mid = service.decide(owner, submitted_multi['delta_id'], True)['objects'][0]['memory_id']
+            first = service.event_relations(owner, 'space:work', memory_id=mid, limit=1)
+            second = service.event_relations(owner, 'space:work', memory_id=mid, after=first['next_after'])
+            self.assertIsNone(second['next_after'])
+            self.assertEqual([edge['event_ref'] for edge in first['relations'] + second['relations']],
+                             submitted_multi['event_refs'])
+            for event in submitted_multi['event_refs']:
+                found = service.event_relations(owner, 'space:work', event_ref=event)
+                self.assertEqual(sum(edge['memory_id'] == mid for edge in found['relations']), 1)
+            # Exercise the non-primary source regardless of the per-test grant salt.
+            last_id = 'evt1' if ref == submitted_multi['event_refs'][-1] else 'evt2'
+            extra = json.loads(capture(b'another observation', '--event-id', last_id).stdout)
+            other_mid = service.decide(owner, extra['delta_id'], True)['objects'][0]['memory_id']
+            for anchor, neighbor in [(mid, other_mid), (other_mid, mid)]:
+                related = service.related_memories(adapter['token'], {'memory_id': anchor, 'space_ref': 'space:work',
+                                                   'purpose': 'session-capture'})
+                self.assertIn(neighbor, [edge['other']['memory_id'] for edge in related['edges']])
+            from aiap_core.mirror import render
+            evidence = [[{'memory_id': ident, 'revision': 1}] for ident in [mid, other_mid]]
+            with self.assertRaisesRegex(Fault, 'E_MIRROR_EVENT_OVERLAP'):
+                render(service, owner, 'space:work', evidence, lambda _: self.fail('overlap reached inference'))
+            grouped = render(service, owner, 'space:work', [evidence[0] + evidence[1]],
+                             lambda _: self.fail('single event reached inference'))
+            self.assertEqual(grouped['traits'], [])
+            for rev, operation in enumerate(['promote', 'archive', 'reactivate'], 1):
+                delta = service.propose_lifecycle(owner, 'space:work', mid, rev, kind=operation, reason='reviewed')
+                service.decide(owner, delta['delta_id'], True, allow_lifecycle=True)
+            restored = service.event_relations(owner, 'space:work', memory_id=mid)['relations']
+            self.assertEqual([edge['event_ref'] for edge in restored], submitted_multi['event_refs'])
+            self.assertTrue(all(edge['revision'] == 4 for edge in restored))
             capture_options = ('--capture-id', 'fixture:same-task')
             submitted = capture(excerpt.encode(), *capture_options)
             self.assertEqual(submitted.returncode, 0, submitted.stdout)

@@ -226,6 +226,8 @@ class _LocalCore(_Binding):
         try:
             if endpoint == "/v1/session":
                 return self.service.session(token)
+            if endpoint == "/v1/memories/confirmed-relations":
+                return self.service.confirmed_relations(token, body)
             if endpoint in ("/v1/memories/similar", "/v1/memories/relations"):
                 return self.service.related_memories(token, body, similar=endpoint.endswith("/similar"))
             if endpoint == "/v1/memories/list":
@@ -383,14 +385,22 @@ def _server(core):
             result["preference_conditions"] = {"conditions": labels, "next_after": cursor}
         return result
 
-    def related_page(memory_id, limit, endpoint):
+    def related_page(memory_id, limit, endpoint, after=None):
         if not 0 < len(memory_id) <= 200 or not 1 <= limit <= 10:
             raise ToolError("E_ARGUMENTS")
+        confirmed = endpoint == "/v1/memories/confirmed-relations"
+        if after is not None and (not confirmed or not re.fullmatch(r"[0-9a-f]{64}", after)):
+            raise ToolError("E_ARGUMENTS")
         token, session = core.session()
-        if session.get("memory_links") is not True:
+        if confirmed:
+            if session.get("confirmed_relations") != "grant-shared-v1":
+                raise ToolError("E_CONFIRMED_RELATIONS_UNSUPPORTED")
+        elif session.get("memory_links") is not True:
             raise ToolError("E_MEMORY_LINKS_UNSUPPORTED")
-        result = core.call(token, endpoint, {"space_ref": core.space, "purpose": core.purpose,
-                                             "memory_id": memory_id, "limit": limit})
+        request = {"space_ref": core.space, "purpose": core.purpose, "memory_id": memory_id, "limit": limit}
+        if after is not None:
+            request["after"] = after
+        result = core.call(token, endpoint, request)
         if result.get("space_ref") != core.space or (result.get("anchor") or {}).get("memory_id") != memory_id:
             raise ToolError("E_RESPONSE_SCOPE")
         return result
@@ -403,9 +413,13 @@ def _server(core):
         return related_page(memory_id, limit, "/v1/memories/similar")
 
     @server.tool()
-    def aiap_memory_relations(memory_id: str, limit: StrictInt = 5) -> dict:
-        """List one-hop replacement and shared evidence-reference links in the bound space."""
-        return related_page(memory_id, limit, "/v1/memories/relations")
+    def aiap_memory_relations(memory_id: str, limit: StrictInt = 5,
+                              mode: Literal["evidence", "confirmed"] = "evidence", after: str | None = None) -> dict:
+        """List replacements and shared evidence. Use confirmed mode for versioned edges shared with this grant.
+        In confirmed mode pass next_after as after to read another page.
+        """
+        endpoint = "/v1/memories/confirmed-relations" if mode == "confirmed" else "/v1/memories/relations"
+        return related_page(memory_id, limit, endpoint, after)
 
     @server.tool()
     def aiap_memory_batch(batch_id: str, items: list[dict], submit: StrictBool = False) -> dict:

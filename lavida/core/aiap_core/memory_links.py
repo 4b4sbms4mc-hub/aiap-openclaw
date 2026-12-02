@@ -54,7 +54,10 @@ def related_memories(service, token, body, *, similar):
                                     for _, _, o, same in best[:limit]]}
         edges = []
         successor = anchor.get('extensions', {}).get(VALIDITY_EXTENSION, {}).get('superseded_by')
-        source = anchor['source'].get('source_ref')
+        def sources(record):
+            source = record['source']
+            return source.get('event_refs', [source['source_ref']])
+        anchor_sources = set(sources(anchor))
         for other in others:
             other_successor = other.get('extensions', {}).get(VALIDITY_EXTENSION, {}).get('superseded_by')
             relations = []
@@ -62,7 +65,7 @@ def related_memories(service, token, body, *, similar):
                 relations.append(('superseded-by', successor['revision']))
             if other_successor and other_successor['id'] == ident:
                 relations.append(('supersedes', other_successor['revision']))
-            if source and source == other['source'].get('source_ref'):
+            if not anchor_sources.isdisjoint(sources(other)):
                 relations.append(('shared-evidence-reference', None))
             for kind, at_revision in relations:
                 edge = {'kind': kind, 'other': _ref(other)}

@@ -101,6 +101,18 @@ class MemoryAdmissionTests(unittest.IsolatedAsyncioTestCase):
         second = seed('Send weekly report every Friday except incident escalations')
         other = self.core.issue_grant(['space:work'], 'aiap-memory', 'fixture')['token']
         foreign = seed('Send weekly report every Friday', other, 'space:work')
+        from aiap_core.relation_store import confirm, set_sharing
+        args = ('space:general', 'related', first, 1, second, 1)
+        pin = self.core.preview_relation(self.owner, *args)['preview_sha256']
+        confirm(self.core, self.owner, *args, pin)
+        private = await self.call('aiap_memory_relations', memory_id=first, mode='confirmed')
+        self.assertEqual(private['relations'], [])
+        grant = self.core.session(self.adapter)['auth_evidence_ref']
+        set_sharing(self.core, self.owner, 'space:general', pin, grant, share=True)
+        shared = await self.call('aiap_memory_relations', memory_id=first, mode='confirmed')
+        self.assertEqual([e['relation_id'] for e in shared['relations']], [pin])
+        with self.assertRaises(ToolError):
+            await self.call('aiap_memory_relations', memory_id=first, after=pin)
         before = self.core.db.read_bytes()
         page = await self.call('aiap_memory_similar', memory_id=first)
         pair, = page['suggestions']
@@ -446,6 +458,58 @@ class InstalledLocalMCPTests(unittest.IsolatedAsyncioTestCase):
 
                     service = Service(data)
                     owner = json.loads((data / 'owner-credentials.json').read_text())['token']
+                    # One running MCP process must observe changes made by separate Owner CLI processes.
+                    extra = await call(session, 'aiap_memory_propose', {'text': 'Guideline for fixture', 'level': 'M2'})
+                    parent = service.decide(owner, extra['delta_id'], True)['objects'][0]['memory_id']
+                    child = decision['objects'][0]['memory_id']
+                    owner_args = ['--credential-file', str(data / 'owner-credentials.json'), '--space', 'space:general']
+                    def relation_cli(command, *args):
+                        return json.loads(subprocess.check_output([*core_cli, command, *owner_args, *args], timeout=15))
+                    args = ['--kind', 'contains', '--from-id', parent, '--from-revision', '1',
+                            '--to-id', child, '--to-revision', '1']
+                    pin = relation_cli('preview-relation', *args)['preview_sha256']
+                    relation_cli('confirm-relation', *args, '--preview-sha256', pin)
+                    lookup = {'memory_id': child, 'mode': 'confirmed'}
+                    self.assertEqual((await call(session, 'aiap_memory_relations', lookup))['relations'], [])
+                    grant_id = json.loads(credential.read_text())['grant_id']
+                    relation_cli('share-relation', '--relation-id', pin, '--grant-id', grant_id)
+                    self.assertEqual(relation_cli('list-relation-shares', '--relation-id', pin)['shares'],
+                                     [{'grant_id': grant_id, 'grant_status': 'active'}])
+                    edge, = (await call(session, 'aiap_memory_relations', lookup))['relations']
+                    self.assertEqual((edge['from']['memory_id'], edge['to']['memory_id']), (parent, child))
+                    relation_cli('withdraw-relation', '--relation-id', pin)
+                    self.assertEqual((await call(session, 'aiap_memory_relations', lookup))['relations'], [])
+                    derivation = ['--kind', 'derived-from', '--from-id', child, '--from-revision', '1',
+                                  '--to-id', parent, '--to-revision', '1']
+                    pin = relation_cli('preview-relation', *derivation)['preview_sha256']
+                    relation_cli('confirm-relation', *derivation, '--preview-sha256', pin)
+                    relation_cli('share-relation', '--relation-id', pin, '--grant-id', grant_id)
+                    for anchor in (child, parent):
+                        page = await call(session, 'aiap_memory_relations', {**lookup, 'memory_id': anchor})
+                        edge, = page['relations']
+                        self.assertEqual((edge['kind'], edge['from']['memory_id'], edge['to']['memory_id']),
+                                         ('derived-from', child, parent))
+                    from aiap_core.client import proposal as make_proposal
+                    adapter = json.loads(credential.read_text())['token']
+                    previous = service.memory_for_update(adapter, 'space:general', parent, 1)
+                    revision = make_proposal(service.session(adapter), 'space:general', 'Updated guideline', old=previous)
+                    service.decide(owner, service.propose(adapter, revision)['delta_id'], True)
+                    derivation[-1] = '2'  # Current revision of the M2 guideline.
+                    reviewed = relation_cli('preview-relation', *derivation)['preview_sha256']
+                    result = relation_cli('confirm-relation', *derivation, '--preview-sha256', reviewed, '--replaces', pin)
+                    self.assertEqual(result['replaced_relation_id'], pin)
+                    self.assertEqual((await call(session, 'aiap_memory_relations', lookup))['relations'], [])
+                    pin = reviewed
+                    relation_cli('share-relation', '--relation-id', pin, '--grant-id', grant_id)
+                    shared, = (await call(session, 'aiap_memory_relations', lookup))['relations']
+                    self.assertEqual(shared['to']['revision'], 2)
+                    updated = service.propose_lifecycle(owner, 'space:general', child, 1,
+                                                        kind='promote', reason='Reviewed conclusion')
+                    service.decide(owner, updated['delta_id'], True, allow_lifecycle=True)
+                    self.assertEqual((await call(session, 'aiap_memory_relations', lookup))['relations'], [])
+                    stale, = relation_cli('list-relations', '--revised-only')['relations']
+                    self.assertEqual(stale['relation_id'], pin)
+                    self.assertEqual(stale['current_endpoints']['from'], {'revision': 2, 'level': 'M2'})
                     ids = []
                     for statement in ('Review the plan', 'Check the schedule', 'Prepare rollback'):
                         fields = dict(statement=statement, condition='Release', runtimes=['deepseek-harness'])
