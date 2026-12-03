@@ -1,4 +1,5 @@
 """Opt-in scoped embedding retrieval. Wang Lu. No persistent vector index."""
+import urllib.error
 import json, math, os, re, time, threading, urllib.request, urllib.parse
 from collections import OrderedDict
 from . import lexical
@@ -84,9 +85,9 @@ def fuse(records, query, semantic, depth, *, match_ranks=None):
                 match_ranks.setdefault(ident, {})[channel] = position
             scores[ident] = scores.get(ident, 0) + 1 / (60 + position)
             candidates[ident] = record
-    needle = query.casefold()
+    needle = lexical.normalized(query)
     return sorted(candidates.values(), key=lambda m: (
-        needle not in m['content'].casefold(), -scores[m['memory_id']], m['memory_id'])), lexical_method
+        needle not in lexical.normalized(m['content']), -scores[m['memory_id']], m['memory_id'])), lexical_method
 
 
 class Semantic(VectorRanker):
@@ -126,7 +127,8 @@ class Semantic(VectorRanker):
                 raw=r.read(2_000_001)
                 if len(raw)>2_000_000:raise ValueError('size')
                 data=json.loads(raw)
-            if time.monotonic()>deadline:raise ValueError('deadline')
+            if time.monotonic() > deadline:
+                raise ProviderUnavailable('E_EMBED_TIMEOUT')
             if data.get('model')!=self.model:raise ValueError('model')
             if self.provider == 'ollama':
                 vectors = data['embeddings']
@@ -145,6 +147,12 @@ class Semantic(VectorRanker):
                 out.append([x/norm for x in v])
             return out
         except ProviderUnavailable:raise
+        except TimeoutError:
+            raise ProviderUnavailable('E_EMBED_TIMEOUT') from None
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, TimeoutError):
+                raise ProviderUnavailable('E_EMBED_TIMEOUT') from None
+            raise ProviderUnavailable('E_EMBED_UNAVAILABLE') from None
         except Exception:raise ProviderUnavailable('E_EMBED_UNAVAILABLE') from None
 
 def semantic_search(service,token,body, *, preference_evidence=False):

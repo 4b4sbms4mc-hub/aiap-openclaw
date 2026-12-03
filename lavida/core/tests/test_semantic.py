@@ -19,6 +19,16 @@ class SemanticTests(unittest.TestCase):
         self.engine.embed=embed
     def query(self,q='travel',**kw):
         return self.s.search(self.work,{'space_refs':['space:work'],'purpose':'work-task','query':q,**kw})
+    def test_normalized_phrase_precedes_partial_match_in_both_modes(self):
+        self.add('core core core aiap aiap aiap')
+        phrase = self.add('项目 ＡＩＡＰ　Core 手册')
+        for hybrid in (False, True):
+            if hybrid:
+                self.setup_engine()
+            result = self.query('aiap core', limit=1)
+            self.assertEqual(result['items'][0]['memory_id'], phrase)
+            self.assertEqual(result['items'][0]['content'], '项目 ＡＩＡＰ　Core 手册')
+
     def test_semantic_no_literal_overlap_and_cache(self):
         self.setup_engine();mid=self.add('我出差乘坐商务舱');self.add('pottery')
         r=self.query();self.assertEqual([x['memory_id'] for x in r['items']],[mid]);self.assertEqual(r['retrieval'],'scoped-hybrid-cosine')
@@ -204,6 +214,20 @@ class SemanticTests(unittest.TestCase):
         self.setup_engine();self.fault('E_SCHEMA',lambda:self.query(limit=True));self.fault('E_SCHEMA',lambda:self.query(endpoint='http://bad'))
 
 class ProviderTests(unittest.TestCase):
+    def test_embedding_transport_timeout_reason(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+
+        engine = Semantic('http://127.0.0.1:1', ['space:work'])
+        for error, reason in (
+            (TimeoutError(), 'E_EMBED_TIMEOUT'),
+            (URLError(TimeoutError()), 'E_EMBED_TIMEOUT'),
+            (URLError(ConnectionRefusedError()), 'E_EMBED_UNAVAILABLE'),
+        ):
+            with self.subTest(error=error), patch.object(engine.opener, 'open', side_effect=error):
+                with self.assertRaisesRegex(ProviderUnavailable, reason):
+                    engine.embed(['text'], time.monotonic() + 5)
+
     def test_openai_embedding_reorders_by_index_and_rejects_duplicates(self):
         requests = []
         indices = [1, 0]

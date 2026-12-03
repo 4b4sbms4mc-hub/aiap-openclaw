@@ -8,8 +8,12 @@ RUNS = re.compile(fr"[{HAN}]+|[^\W{HAN}]+")
 METHOD = "scoped-offline-bm25"
 
 
+def normalized(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
 def terms(text):
-    for match in RUNS.finditer(unicodedata.normalize("NFKC", text).casefold()):
+    for match in RUNS.finditer(normalized(text)):
         word = match.group()
         if len(word) > 1 and re.fullmatch(fr"[{HAN}]+", word):
             yield from (word[i:i + 2] for i in range(len(word) - 1))
@@ -18,8 +22,8 @@ def terms(text):
 
 
 def rank(records, query, limit):
-    needle = query.casefold()
-    exact = [i for i, record in enumerate(records) if needle in record["content"].casefold()]
+    needle = normalized(query)
+    exact = [i for i, record in enumerate(records) if needle in normalized(record["content"])]
     tokens = list(dict.fromkeys(terms(query)))
     ordered = exact
     method = METHOD
