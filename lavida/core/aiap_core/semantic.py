@@ -23,6 +23,12 @@ class VectorRanker:
         self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(2)
 
+    def embedding_space(self):
+        rules = self.encoding_rules()
+        descriptor = dict(schema=1, provider=self.provider, model=self.model, dimensions=self.dimensions,
+                          normalization='l2', metric='cosine', **rules)
+        return {'id': 'sha256:' + digest(descriptor), **descriptor}
+
     def rank(self, query, records, namespace, guard, depth):
         if any(len(m['content']) > 16000 for m in records):
             raise ProviderUnavailable('E_EMBED_LIMIT')
@@ -30,14 +36,13 @@ class VectorRanker:
             raise ProviderUnavailable('E_EMBED_BUSY')
         try:
             deadline = time.monotonic() + 100
-            prefix = (namespace, self.provider, self.model_key, self.model, self.dimensions)
+            space = self.embedding_space()
+            prefix = (namespace, self.model_key, space['id'])
             with self.lock:
                 for key in list(self.cache):
                     if self.cache[key][0] < time.monotonic():
                         del self.cache[key]
-            prompt = query
-            if self.provider == 'ollama' or (self.provider == 'openai' and 'qwen3-embedding' in self.model.lower()):
-                prompt = 'Instruct: Retrieve personal memories relevant to the question.\nQuery:' + query
+            prompt = space['query_prefix'] + query
             guard([])
             query_vector = self.embed([prompt], deadline)[0]
             ranked = []
@@ -54,7 +59,7 @@ class VectorRanker:
                 if missing:
                     outbound = [m for _, m in missing]
                     guard(outbound)
-                    embedded = self.embed([m['content'] for m in outbound], deadline)
+                    embedded = self.embed([space['document_prefix'] + m['content'] for m in outbound], deadline)
                     guard(outbound)
                     with self.lock:
                         for (key, _), vector in zip(missing, embedded):
@@ -91,7 +96,7 @@ def fuse(records, query, semantic, depth, *, match_ranks=None):
 
 
 class Semantic(VectorRanker):
-    def __init__(self, endpoint, scopes, model='qwen3-embedding:0.6b', dimensions=1024, *, provider='ollama'):
+    def __init__(self, endpoint, scopes, model='qwen3-embedding:0.6b', dimensions=1024, *, provider='ollama', revision=None, profile='auto'):
         u=urllib.parse.urlsplit(endpoint)
         require(u.scheme in ('http','https') and u.hostname and not u.username and not u.password and not u.query and not u.fragment and u.path in ('','/'), 'E_EMBED_CONFIG')
         super().__init__(scopes)
@@ -100,8 +105,20 @@ class Semantic(VectorRanker):
         self.endpoint = self.model_key = endpoint.rstrip('/')
         self.model = model
         self.dimensions = dimensions
+        require(revision is None or (isinstance(revision, str) and 0 < len(revision.strip()) <= 200), 'E_EMBED_CONFIG')
+        require(profile in ('auto', 'plain', 'qwen', 'e5'), 'E_EMBED_CONFIG')
+        if profile == 'auto':
+            profile = 'qwen' if provider == 'ollama' or 'qwen3-embedding' in model.lower() else 'plain'
+        self.profile = profile
+        self.revision = revision
         self.provider = provider
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    def encoding_rules(self):
+        prefixes = {'plain': '', 'e5': 'query: ', 'qwen': 'Instruct: Retrieve personal memories relevant to the question.\nQuery:'}
+        return dict(revision=self.revision, deployment=digest(self.endpoint), preprocessing=self.profile,
+                    pooling='provider', query_prefix=prefixes[self.profile],
+                    document_prefix='passage: ' if self.profile == 'e5' else '')
+
     @classmethod
     def from_environment(cls):
         endpoint=os.environ.get('AIAP_EMBED_URL')
@@ -110,7 +127,8 @@ class Semantic(VectorRanker):
             from .system_embedding import SystemEmbedding
             return SystemEmbedding(language, os.environ.get('AIAP_EMBED_SPACES', '').split(','))
         if not endpoint:return None
-        return cls(endpoint,os.environ.get('AIAP_EMBED_SPACES','').split(','))
+        return cls(endpoint, os.environ.get('AIAP_EMBED_SPACES','').split(','),
+                   revision=os.environ.get('AIAP_EMBED_REVISION'), profile=os.environ.get('AIAP_EMBED_PROFILE', 'auto'))
     def embed(self,texts,deadline):
         remaining=deadline-time.monotonic()
         if remaining<=0:raise ProviderUnavailable('E_EMBED_TIMEOUT')
@@ -231,5 +249,5 @@ def semantic_search(service,token,body, *, preference_evidence=False):
     items = ranked[:limit]
     if preference_evidence:
         items = [dict(record, match_ranks=match_ranks[record['memory_id']]) for record in items]
-    return {'items':items,'count':len(items),'possibly_more':len(ranked)>limit,'retrieval':'scoped-hybrid-cosine','retrieval_reason':'hybrid-ranked','space_refs':scopes,'semantic_enabled':True,'degraded':False,'embedding_model':engine.model,
+    return {'items':items,'count':len(items),'possibly_more':len(ranked)>limit,'retrieval':'scoped-hybrid-cosine','retrieval_reason':'hybrid-ranked','space_refs':scopes,'semantic_enabled':True,'degraded':False,'embedding_model':engine.model,'embedding_space':engine.embedding_space(),
             'fusion':'reciprocal-rank','lexical_retrieval':lexical_method}

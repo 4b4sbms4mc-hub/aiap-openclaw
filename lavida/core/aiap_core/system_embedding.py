@@ -42,6 +42,11 @@ class SystemEmbedding(VectorRanker):
         self.model = f'apple-natural-language:{self.native.modelIdentifier()}@{self.native.revision()}'
         self.loaded = False
 
+    def encoding_rules(self):
+        return dict(revision=self.native.revision() if self.native else None, language=self.language,
+                    preprocessing='apple-contextual-v1', pooling='sum-nonempty-token-ranges',
+                    query_prefix='', document_prefix='')
+
     def setup(self):
         reason = self.error
         if self.native is not None and not self.native.hasAvailableAssets():

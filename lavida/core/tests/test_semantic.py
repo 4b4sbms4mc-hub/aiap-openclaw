@@ -136,6 +136,26 @@ class SemanticTests(unittest.TestCase):
         self.engine.scopes.clear()
         self.assertEqual(self.query()['retrieval_reason'], 'scope-not-enabled')
 
+    def test_encoding_revision_rebuilds_from_original(self):
+        self.setup_engine()
+        self.engine.profile = 'e5'
+        self.engine.revision = 'weights-v1'
+        memory = self.add('travel 高铁')
+        first = self.query()
+        self.assertEqual(self.sent, ['query: travel', 'passage: travel 高铁'])
+        self.sent.clear()
+        self.assertEqual(self.query()['embedding_space'], first['embedding_space'])
+        self.assertEqual(self.sent, ['query: travel'])
+        self.engine.revision = 'weights-v2'
+        self.sent.clear()
+        second = self.query()
+        self.assertNotEqual(first['embedding_space']['id'], second['embedding_space']['id'])
+        self.assertEqual(second['items'][0]['memory_id'], memory)
+        self.assertEqual(second['items'][0]['content'], 'travel 高铁')
+        self.assertEqual(self.sent, ['query: travel', 'passage: travel 高铁'])
+        self.engine.profile = 'plain'
+        self.assertNotEqual(second['embedding_space']['id'], self.query()['embedding_space']['id'])
+
     def test_scope_filter_before_provider(self):
         self.setup_engine();self.add('work travel');self.add('SECRET travel',space='space:life',token=self.life)
         self.query();self.assertNotIn('SECRET',str(self.sent))

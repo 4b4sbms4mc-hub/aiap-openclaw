@@ -218,7 +218,8 @@ class _LocalCore(_Binding):
             dimensions = 1024 if args.embedding_dimensions is None else args.embedding_dimensions
             try:
                 self.service.semantic = Semantic(args.embedding_url, [self.space], args.embedding_model,
-                                                 dimensions, provider="openai")
+                                                 dimensions, provider="openai", revision=getattr(args, "embedding_revision", None),
+                                                 profile=getattr(args, "embedding_profile", None) or "auto")
             except (ValueError, Fault):
                 raise ValueError("E_EMBED_CONFIG") from None
 
@@ -630,7 +631,7 @@ def _server(core):
                             "last_used_at": (item.get("lifecycle") or {}).get("last_used_at"),
                             "content": content, "truncated": len(content) < len(item["content"])})
         output = {"results": results, "space_ref": core.space, "retrieval": response.get("retrieval"),
-                "embedding_model": response.get("embedding_model"),
+                "embedding_model": response.get("embedding_model"), "embedding_space": response.get("embedding_space"),
                 "semantic_unavailable": response.get("semantic_unavailable"), "degraded": response.get("degraded"),
                 "retrieval_reason": response.get("retrieval_reason"),
                 "fusion": response.get("fusion"), "lexical_retrieval": response.get("lexical_retrieval"),

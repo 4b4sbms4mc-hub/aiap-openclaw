@@ -29,6 +29,8 @@ def main():
     source.add_argument("--data-dir", help="Private local Core data directory for in-process storage")
     serve.add_argument("--embedding-url", help="Trusted OpenAI-compatible embedding server origin for --data-dir")
     serve.add_argument("--embedding-model", help="Model ID for --embedding-url")
+    serve.add_argument("--embedding-revision", help="Deployment revision of model weights and tokenizer")
+    serve.add_argument("--embedding-profile", choices=("auto", "plain", "qwen", "e5"), help="Query and document encoding rules")
     serve.add_argument("--embedding-dimensions", type=int, help="Embedding vector size (default: 1024)")
     serve.add_argument("--credential-file", required=True)
     serve.add_argument("--avatar-id", required=True)
@@ -62,7 +64,7 @@ def main():
         if a.embedding_url is not None:
             if a.data_dir is None or not a.embedding_model:
                 p.error("--embedding-url requires --data-dir and --embedding-model")
-        elif a.embedding_model is not None or a.embedding_dimensions is not None:
+        elif any(v is not None for v in (a.embedding_model, a.embedding_dimensions, a.embedding_revision, a.embedding_profile)):
             p.error("--embedding-model and --embedding-dimensions require --embedding-url")
         try:
             from .memory_mcp import serve
