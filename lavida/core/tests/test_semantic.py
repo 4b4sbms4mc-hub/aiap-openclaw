@@ -124,6 +124,24 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual({i['memory_id'] for i in r['items']}, {sem, lex})
         self.assertEqual(r['lexical_retrieval'], 'scoped-offline-bm25')
 
+    def test_fusion_offset_is_independent_of_encoding_space(self):
+        from unittest.mock import patch
+        from aiap_core.semantic import fuse
+        records = [dict(memory_id=str(i), content=text) for i, text in enumerate(
+            ['海外出差', 'morning', 'tea', 'reserve a journey', 'journey planning details'])]
+        with patch.dict('os.environ', AIAP_FUSION_RANK_OFFSET='0'):
+            self.setup_engine()
+            space = self.engine.embedding_space()
+            self.add('travel')
+            self.assertEqual(self.query()['fusion_rank_offset'], 0)
+            other = Semantic('http://127.0.0.1:1', ['space:work'], dimensions=2, fusion_rank_offset=60)
+            self.assertEqual(other.embedding_space(), space)
+            self.assertEqual(other.fusion_rank_offset, 60)
+        # A weak match in both channels competes with a leading semantic-only hit.
+        for offset, first in [(60, '3'), (0, '0')]:
+            ranked, _ = fuse(records, 'journey details', records[:4], 60, rank_offset=offset)
+            self.assertEqual(ranked[0]['memory_id'], first)
+
     def test_retrieval_diagnostics(self):
         self.assertEqual(self.query()['retrieval_reason'], 'embedding-not-configured')
         self.setup_engine()

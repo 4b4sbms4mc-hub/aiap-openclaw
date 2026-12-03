@@ -13,8 +13,8 @@ from .semantic import ProviderUnavailable, VectorRanker
 class SystemEmbedding(VectorRanker):
     provider = 'system'
 
-    def __init__(self, language, scopes):
-        super().__init__(scopes)
+    def __init__(self, language, scopes, *, fusion_rank_offset=None):
+        super().__init__(scopes, fusion_rank_offset=fusion_rank_offset)
         require(isinstance(language, str) and re.fullmatch(r'[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}', language),
                 'E_EMBED_CONFIG')
         self.language = language

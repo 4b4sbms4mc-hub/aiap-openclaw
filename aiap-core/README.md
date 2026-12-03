@@ -81,6 +81,8 @@ To enable hybrid semantic retrieval in local mode, add `--embedding-url http://1
 
 Hybrid searches return an `embedding_space` descriptor with a fingerprint of the encoder configuration, model revision, dimensions, input rules, pooling and similarity metric. Core keeps the approved source text and keys its in-memory vector cache by this space and the authorized memory revision. A changed space encodes the source again on demand. MCP reports a null space on lexical fallback. For HTTP deployments, pin the encoder and tokenizer at the provider and supply the deployment revision with `--embedding-revision`. This value is operator-declared. A mutable model alias alone cannot identify changed server weights. Use `--embedding-profile e5` for models requiring distinct query and passage prefixes, or `plain` for unchanged text. The system encoder reports the Apple model revision and configured language. Cross-language accuracy depends on the encoder and the language pair.
 
+Local hybrid search accepts `--fusion-rank-offset 0` to give the first few results from each channel more weight. The default offset is 60. Core also accepts `AIAP_FUSION_RANK_OFFSET` in its environment. Hybrid responses report the offset used. Changing the offset reorders candidates and can reuse the same encoded memories.
+
 Search reports the actual retrieval method for the request. On a Core with retrieval diagnostics, `retrieval_reason` distinguishes `hybrid-ranked`, `embedding-not-configured`, `scope-not-enabled`, `empty-query`, `no-eligible-records`, and `embedding-unavailable`. A provider failure sets `degraded` to true and supplies its error code in `semantic_unavailable`. When an older Core omits a diagnostic, MCP returns null for that field.
 
 ### Browse approved memories

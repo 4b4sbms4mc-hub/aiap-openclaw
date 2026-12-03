@@ -30,6 +30,7 @@ def main():
     serve.add_argument("--embedding-url", help="Trusted OpenAI-compatible embedding server origin for --data-dir")
     serve.add_argument("--embedding-model", help="Model ID for --embedding-url")
     serve.add_argument("--embedding-revision", help="Deployment revision of model weights and tokenizer")
+    serve.add_argument("--fusion-rank-offset", type=int, choices=(0, 60), help="Hybrid ranking offset (default: 60); 0 emphasizes early ranks")
     serve.add_argument("--embedding-profile", choices=("auto", "plain", "qwen", "e5"), help="Query and document encoding rules")
     serve.add_argument("--embedding-dimensions", type=int, help="Embedding vector size (default: 1024)")
     serve.add_argument("--credential-file", required=True)
@@ -61,6 +62,8 @@ def main():
     elif a.cmd == "mcp":
         if a.system_embedding_language is not None and (a.data_dir is None or a.embedding_url):
             p.error("--system-embedding-language requires --data-dir and cannot be combined with --embedding-url")
+        if a.fusion_rank_offset is not None and not (a.embedding_url or a.system_embedding_language):
+            p.error("--fusion-rank-offset requires local embedding configuration")
         if a.embedding_url is not None:
             if a.data_dir is None or not a.embedding_model:
                 p.error("--embedding-url requires --data-dir and --embedding-model")

@@ -13,11 +13,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ProviderUnavailable('E_EMBED_REDIRECT')
 
 class VectorRanker:
-    def __init__(self, scopes):
+    def __init__(self, scopes, *, fusion_rank_offset=None):
         require(isinstance(scopes, (tuple, list, set, frozenset)) and scopes and all(
             isinstance(scope, str) and (scope in ('space:general', 'space:life', 'space:work')
             or re.fullmatch(r'space:project:[a-z0-9][a-z0-9-]{0,62}', scope)) for scope in scopes
         ), 'E_EMBED_CONFIG')
+        offset = os.environ.get('AIAP_FUSION_RANK_OFFSET', '60') if fusion_rank_offset is None else fusion_rank_offset
+        require(str(offset) in ('0', '60'), 'E_EMBED_CONFIG')
+        self.fusion_rank_offset = int(offset)
         self.scopes = set(scopes)
         self.cache = OrderedDict()
         self.lock = threading.Lock()
@@ -80,7 +83,7 @@ class VectorRanker:
             self.slots.release()
 
 
-def fuse(records, query, semantic, depth, *, match_ranks=None):
+def fuse(records, query, semantic, depth, *, match_ranks=None, rank_offset=60):
     words, _, lexical_method = lexical.rank(records, query, depth)
     scores, candidates = {}, {}
     for channel, ranking in (('semantic', semantic[:depth]), ('lexical', words)):
@@ -88,18 +91,20 @@ def fuse(records, query, semantic, depth, *, match_ranks=None):
             ident = record['memory_id']
             if match_ranks is not None:
                 match_ranks.setdefault(ident, {})[channel] = position
-            scores[ident] = scores.get(ident, 0) + 1 / (60 + position)
+            scores[ident] = scores.get(ident, 0) + 1 / (rank_offset + position)
             candidates[ident] = record
+    semantic_positions = {m['memory_id']: i for i, m in enumerate(semantic[:depth])} if rank_offset == 0 else {}
     needle = lexical.normalized(query)
     return sorted(candidates.values(), key=lambda m: (
-        needle not in lexical.normalized(m['content']), -scores[m['memory_id']], m['memory_id'])), lexical_method
+        needle not in lexical.normalized(m['content']), -scores[m['memory_id']],
+        semantic_positions.get(m['memory_id'], depth), m['memory_id'])), lexical_method
 
 
 class Semantic(VectorRanker):
-    def __init__(self, endpoint, scopes, model='qwen3-embedding:0.6b', dimensions=1024, *, provider='ollama', revision=None, profile='auto'):
+    def __init__(self, endpoint, scopes, model='qwen3-embedding:0.6b', dimensions=1024, *, provider='ollama', revision=None, profile='auto', fusion_rank_offset=None):
         u=urllib.parse.urlsplit(endpoint)
         require(u.scheme in ('http','https') and u.hostname and not u.username and not u.password and not u.query and not u.fragment and u.path in ('','/'), 'E_EMBED_CONFIG')
-        super().__init__(scopes)
+        super().__init__(scopes, fusion_rank_offset=fusion_rank_offset)
         require(provider in ('ollama', 'openai') and isinstance(model, str) and 0 < len(model.strip()) <= 200
                 and type(dimensions) is int and 1 <= dimensions <= 4096, 'E_EMBED_CONFIG')
         self.endpoint = self.model_key = endpoint.rstrip('/')
@@ -237,7 +242,9 @@ def semantic_search(service,token,body, *, preference_evidence=False):
         depth = max(60, limit + 1)
         semantic = engine.rank(body['query'], records, namespace, guard, depth)
         match_ranks = {} if preference_evidence else None
-        ranked, lexical_method = fuse(records, body['query'], semantic, depth, match_ranks=match_ranks)
+        rank_offset = engine.fusion_rank_offset
+        ranked, lexical_method = fuse(records, body['query'], semantic, depth,
+                                      match_ranks=match_ranks, rank_offset=rank_offset)
     except ProviderUnavailable as e:
         require(service.semantic is engine and set(scopes) <= engine.scopes, 'E_SEARCH_STATE_CHANGED', 409)
         result=literal_result()
@@ -250,4 +257,4 @@ def semantic_search(service,token,body, *, preference_evidence=False):
     if preference_evidence:
         items = [dict(record, match_ranks=match_ranks[record['memory_id']]) for record in items]
     return {'items':items,'count':len(items),'possibly_more':len(ranked)>limit,'retrieval':'scoped-hybrid-cosine','retrieval_reason':'hybrid-ranked','space_refs':scopes,'semantic_enabled':True,'degraded':False,'embedding_model':engine.model,'embedding_space':engine.embedding_space(),
-            'fusion':'reciprocal-rank','lexical_retrieval':lexical_method}
+            'fusion':'reciprocal-rank','fusion_rank_offset':rank_offset,'lexical_retrieval':lexical_method}
