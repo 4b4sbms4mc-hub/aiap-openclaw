@@ -95,7 +95,7 @@ python -m aiap_core --data-dir "$AIAP_DATA_DIR" translate-english \
   --memory-id "$MEMORY_ID" --revision "$MEMORY_REVISION" --model "$TRANSLATOR_MODEL"
 ```
 
-This command sends one approved text to `127.0.0.1:1234` (select another loopback port with `--port`). It requires a complete structured response from the requested model, then checks the grant, source and revision again. The receipt records the model ID and translation rules version. To index an existing translation instead, pipe its UTF-8 text into `index-english` with the same credential, space, ID and revision, plus `--translator NAME_OR_MODEL_REVISION --rules-version VERSION`. Running either command again replaces the English copy for that memory. Index new source revisions to refresh coverage.
+This command sends one approved text to `127.0.0.1:1234` (select another loopback port with `--port`). It requires a complete structured response from the requested model, then checks the grant, source and revision again. The receipt records the model ID and translation rules version. To index an existing translation instead, pipe its UTF-8 text into `index-english` with the same credential, space, ID and revision, plus `--translator NAME_OR_MODEL_REVISION --rules-version VERSION`. Running either command again replaces the English copy for that memory. Index new source revisions to refresh coverage. Use the Owner command `english-index-status` with the same credential, space, memory ID and current revision to read the copy status (`missing`, `current` or `stale`), indexed revision, translator and rules version.
 
 For example, a runtime looking up a Japanese question in a mixed-language space can call `aiap_memory_search` with these arguments:
 

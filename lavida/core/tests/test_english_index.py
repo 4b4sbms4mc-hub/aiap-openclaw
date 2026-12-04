@@ -43,6 +43,11 @@ class EnglishIndexTests(unittest.TestCase):
         self.assertEqual((receipt['translator'], receipt['rules_version']), ('fixture-1', 'policy-2'))
         self.assertNotIn(translated, output.stdout)
         self.assertEqual(self.s.memory_for_update(self.work, 'space:work', mid, 1)['content'], text)
+        command = [sys.executable, '-m', 'aiap_core', '--data-dir', self.tmp.name, 'english-index-status',
+                   '--memory-id', mid, '--space', 'space:work', '--revision', '1', '--credential-file', str(credential)]
+        inspected = json.loads(subprocess.check_output(command, text=True))
+        self.assertEqual((inspected['status'], inspected['translator'], inspected['rules_version']),
+                         ('current', 'fixture-1', 'policy-2'))
         current = english_index.current
         self.assertEqual(current(self.s, avatar, 'space:work', [record]), {mid: translated})
         self.assertEqual(current(self.s, avatar, 'space:life', [record]), {})
@@ -57,6 +62,24 @@ class EnglishIndexTests(unittest.TestCase):
                 english_index.store(self.s, grant, 'space:work', mid, revision, translated,
                                     translator='fixture', rules_version='2')
             self.assertEqual(error.exception.code, expected)
+
+    def test_owner_can_inspect_rule_version_without_returning_english_text(self):
+        source = self.add('設計資料')
+        def inspect(token, revision):
+            return english_index.status(self.s, token, 'space:work', source, revision)
+        self.assertEqual(inspect(self.owner, 1)['status'], 'missing')
+        english_index.store(self.s, self.owner, 'space:work', source, 1, 'Design files',
+                            translator='fixture@1', rules_version='v3')
+        result = inspect(self.owner, 1)
+        self.assertEqual((result['status'], result['translator'], result['rules_version']), ('current', 'fixture@1', 'v3'))
+        self.assertNotIn('Design files', json.dumps(result))
+        with self.assertRaises(Fault):
+            inspect(self.work, 1)
+        old = self.s.memory_for_update(self.work, 'space:work', source, 1)
+        change = self.draft('改訂された設計資料', old=old)
+        self.s.decide(self.owner, self.s.propose(self.work, change)['delta_id'], True)
+        result = inspect(self.owner, 2)
+        self.assertEqual((result['status'], result['indexed_revision']), ('stale', 1))
 
     def test_english_text_is_purged_with_memory_and_deletion_rolls_back_together(self):
         mid = self.add('记录只保留七天')

@@ -63,6 +63,27 @@ def store(service, token, space, memory_id, revision, text, *, translator, rules
                 'translator': translator, 'rules_version': rules_version}
 
 
+def status(service, token, space, memory_id, revision):
+    """Show provenance for a derived copy without exposing the translation."""
+    with service.tx(read_only=True) as core:
+        grant, record = _source(service, core, token, space, memory_id, revision)
+        result = dict(memory_id=memory_id, revision=revision, language='en', status='missing')
+        path = _path(service, grant['avatar'], space)
+        if path is None:
+            return result
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as index:
+            index.execute('BEGIN')
+            if not index.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").fetchone():
+                return result
+            row = index.execute('SELECT revision,source_binding,translator,rules_version FROM entries WHERE memory_id=?',
+                                (memory_id,)).fetchone()
+        if row:
+            source_revision, binding, translator, rules_version = row
+            result.update(status='current' if binding == _binding(record) and source_revision == revision else 'stale',
+                          indexed_revision=source_revision, translator=translator, rules_version=rules_version)
+        return result
+
+
 def current(service, avatar, space, records):
     """Read matching entries for a previously authorized snapshot of this space."""
     eligible = {r['memory_id']: r for r in records if r['scope']['space_ref'] == space}

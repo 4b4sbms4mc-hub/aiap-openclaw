@@ -252,6 +252,10 @@ def main():
     for option in ('credential-file', 'space', 'memory-id', 'translator', 'rules-version'):
         english.add_argument('--' + option, required=True)
     english.add_argument('--revision', type=int, required=True)
+    english_status = sp.add_parser('english-index-status', help='Read the translator, rules and source revision for one English copy.')
+    for option in ('credential-file', 'space', 'memory-id'):
+        english_status.add_argument('--' + option, required=True)
+    english_status.add_argument('--revision', type=int, required=True)
     automatic_english = sp.add_parser('translate-english', help='Generate an English search copy through a loopback model.')
     for option in ('credential-file', 'space', 'memory-id', 'model'):
         automatic_english.add_argument('--' + option, required=True)
@@ -464,7 +468,7 @@ def main():
         print(json.dumps(result,ensure_ascii=False,indent=2))
         return
     local=getattr(args,'local',False)
-    local_commands = ('translate-english', 'index-english', 'list-memories', 'preflight-candidate', 'pending', *procedural_commands, 'capture-session', 'capture-owner-observation', 'context', 'context-ack', 'confirm-use',
+    local_commands = ('english-index-status', 'translate-english', 'index-english', 'list-memories', 'preflight-candidate', 'pending', *procedural_commands, 'capture-session', 'capture-owner-observation', 'context', 'context-ack', 'confirm-use',
                       'summary', 'project-space', 'set-validity', 'compare-local-checkpoint', 'preference-candidates', 'review-preference-evidence', 'preview-preference', 'confirm-preference', 'withdraw-preference', 'recall-preferences', 'list-preferences', 'evidence-relations', 'event-relations', 'preview-relation', 'confirm-relation', 'share-relation', 'unshare-relation', 'withdraw-relation', 'list-relation-shares', 'list-relations', 'preference-history', 'preference-manifest', 'preview-preference-baseline', 'activate-preference-baseline', 'mirror-preview', 'mirror-refresh', 'mirror-show', 'mirror-review-sources', 'mirror-clear', 'history', 'grants', 'grant-reissue', 'audit',
                       'compact-core', 'compact-manifest', 'profile-summary',
                       'profile-summary-select', 'profile-summary-clear', *_LIFECYCLE_COMMANDS)
@@ -676,6 +680,9 @@ def main():
         from .english_index import generate
         result = generate(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.revision,
                           model=args.model, port=args.port)
+    elif args.command == 'english-index-status':
+        from .english_index import status
+        result = status(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.revision)
     elif args.command == 'index-english':
         from .english_index import store
         result = store(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.revision,
