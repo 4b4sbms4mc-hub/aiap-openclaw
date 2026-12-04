@@ -10,6 +10,17 @@ from .contracts import digest, require
 from .service import encode, save_private
 
 
+DIRECTED_LEVELS = {'contains': ('M2', 'M1'), 'applies': ('M1', 'M2'), 'derived-from': ('M1', 'M2')}
+
+
+def relation_document(avatar, scope, kind, left, right):
+    if kind == 'related':
+        left, right = sorted((left, right), key=lambda end: end['memory_id'])
+    else:
+        require((left['level'], right['level']) == DIRECTED_LEVELS[kind], 'E_RELATION_LEVEL', 422)
+    return {'avatar_id': avatar, 'scope': scope, 'kind': kind, 'from': left, 'to': right}
+
+
 def _file(service, avatar, scope, create):
     path = service.directory / ('relations-' + digest([avatar, scope]) + '.sqlite3')
     if create:
@@ -205,3 +216,88 @@ def neighbors(service, token, space, memory_id, after='', limit=20, *, purpose=N
                         if len(edges) > limit:
                             break
         return {'relations': edges[:limit], 'next_after': edges[limit - 1]['relation_id'] if len(edges) > limit else None}
+
+
+def _current_endpoints(service, core, avatar, space, scope, window):
+    revisions = {item['memory_id']: item['revision'] for item in window}
+    slots = ','.join('?' for _ in revisions)
+    rows = core.execute(f'SELECT body FROM memories WHERE avatar=? AND space=? AND id IN ({slots})',
+                        (avatar, space, *revisions))
+    now = service.now()
+    endpoints = {}
+    for (body,) in rows:
+        memory = json.loads(body)
+        mid = memory['memory_id']
+        if (memory['scope'] == scope and memory['revision'] == revisions[mid] and memory['level'] in ('M1', 'M2')
+                and service._memory_validity(memory, now) == 'current'):
+            endpoints[mid] = {key: memory[key] for key in ('memory_id', 'level', 'revision')}
+    return endpoints
+
+
+def _pair_documents(avatar, scope, anchor, candidate):
+    yield relation_document(avatar, scope, 'related', anchor, candidate)
+    for left, right in ((anchor, candidate), (candidate, anchor)):
+        levels = (left['level'], right['level'])
+        for kind, required_levels in DIRECTED_LEVELS.items():
+            if levels == required_levels:
+                yield relation_document(avatar, scope, kind, left, right)
+
+
+def rerank_one_hop(service, token, space, purpose, ranked, *, anchor_ids=None, protected_ids=()):
+    """Promote at most one existing text hit by one place, using separately matched direct neighbors.
+
+    Read only the first 20 candidates. The strongest original text hit anchors by default.
+    Callers can instead nominate any of the first three hits. Runtime grants must receive
+    an explicit share for each supporting edge. Edges are probed by current-version digest,
+    so even a high-degree anchor never causes an unbounded neighborhood scan.
+    """
+    require(isinstance(purpose, str) and bool(purpose))
+    window = ranked[:20]
+    with service.tx(read_only=True) as core:
+        grant = service._grant(core, token)
+        service._allow(grant, [space], 'read', purpose)
+        scope = service._scope(core, grant, space)
+        if len(window) < 2:
+            return ranked, {}
+        anchors = [item['memory_id'] for item in window[:3] if anchor_ids is None or item['memory_id'] in anchor_ids]
+        if anchor_ids is None:
+            anchors = anchors[:1]
+        path = _file(service, grant['avatar'], scope, False)
+        if not anchors or path is None:
+            return ranked, {}
+        endpoints = _current_endpoints(service, core, grant['avatar'], space, scope, window)
+        pairs = {}
+        for rank, anchor in enumerate(anchors):
+            if anchor not in endpoints:
+                continue
+            for mid, candidate in endpoints.items():
+                if mid in anchors:
+                    continue
+                for doc in _pair_documents(grant['avatar'], scope, endpoints[anchor], candidate):
+                    pairs[digest(doc)] = (mid, rank, doc)
+        if not pairs:
+            return ranked, {}
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as graph:
+            graph.execute('BEGIN')
+            tables = {row[0] for row in graph.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {'edges', 'shares'} <= tables:
+                return ranked, {}
+            slots = ','.join('?' for _ in pairs)
+            rows = graph.execute(f'''SELECT e.id,e.src,e.dst,e.body FROM edges e
+                                  WHERE e.id IN ({slots}) AND EXISTS
+                                  (SELECT 1 FROM shares WHERE edge_id=e.id AND grant_id=?)''',
+                                 (*pairs, grant['id']))
+            supported = {}
+            for key, src, dst, body in rows:
+                mid, rank, doc = pairs[key]
+                require(json.loads(body) == doc and src == doc['from']['memory_id'] and dst == doc['to']['memory_id'],
+                        'E_INTEGRITY', 500)
+                supported[mid] = min(rank, supported.get(mid, rank))
+    for position, item in enumerate(window[1:], 1):
+        mid = item['memory_id']
+        previous = window[position - 1]['memory_id']
+        if mid in supported and previous not in anchors and previous not in protected_ids and previous not in supported:
+            result = list(ranked)
+            result[position - 1], result[position] = result[position], result[position - 1]
+            return result, {mid: anchors[supported[mid]]}
+    return ranked, {}

@@ -85,6 +85,28 @@ Local hybrid search accepts `--fusion-rank-offset 0` to give the first few resul
 
 Search reports the actual retrieval method for the request. On a Core with retrieval diagnostics, `retrieval_reason` distinguishes `hybrid-ranked`, `embedding-not-configured`, `scope-not-enabled`, `empty-query`, `no-eligible-records`, and `embedding-unavailable`. A provider failure sets `degraded` to true and supplies its error code in `semantic_unavailable`. When an older Core omits a diagnostic, MCP returns null for that field.
 
+### English search copies and direct memory relationships
+
+The Owner can generate an English search copy for an approved memory. Obtain the current memory ID and revision from a browse or search result. Set the shell variables below to the local Core directory, private Owner credential file, memory ID, revision and model ID served by a loopback OpenAI-compatible server.
+
+```sh
+python -m aiap_core --data-dir "$AIAP_DATA_DIR" translate-english \
+  --credential-file "$AIAP_OWNER_CREDENTIAL" --space space:work \
+  --memory-id "$MEMORY_ID" --revision "$MEMORY_REVISION" --model "$TRANSLATOR_MODEL"
+```
+
+This command sends one approved text to `127.0.0.1:1234` (select another loopback port with `--port`). It requires a complete structured response from the requested model, then checks the grant, source and revision again. The receipt records the model ID and translation rules version. To index an existing translation instead, pipe its UTF-8 text into `index-english` with the same credential, space, ID and revision, plus `--translator NAME_OR_MODEL_REVISION --rules-version VERSION`. Running either command again replaces the English copy for that memory. Index new source revisions to refresh coverage.
+
+For example, a runtime looking up a Japanese question in a mixed-language space can call `aiap_memory_search` with these arguments:
+
+```json
+{"query":"設計チームは何曜日にバックアップしますか？","english_query":"On which day does the design team back up its files?","relation_assist":true,"limit":5}
+```
+
+The runtime supplies the English query. Core searches within the authorized space and returns the approved source content, ID and revision. Inspect `english_index_count` for available English copies and `relation_adjusted_count` for returned hits promoted by a directly related candidate. Confirm the endpoints and share the edge with the runtime grant to enable relationship support. Ranking support does not establish factual correctness.
+
+English copies contain private text. Offline whole-directory backups should include the private `english-index-*.sqlite3` files. A database-only backup or isolated signed-checkpoint recovery requires rebuilding these derived copies. The original revision remains authoritative. Deleting the memory removes its English copy in the same transaction; older backups follow their own retention periods.
+
 ### Browse approved memories
 
 To suggest archiving a memory, call `aiap_memory_propose_archive` with its ID, current revision, and reason. The Owner reviews the request and decides through the local Core CLI. After approval, the memory appears under M3.

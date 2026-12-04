@@ -55,6 +55,51 @@ class MemoryAdmissionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.server.call_tool(name, arguments)
         return result.structured_content or json.loads(result.content[0].text)
 
+    async def test_search_english_index_and_shared_one_hop_return_originals(self):
+        from aiap_core.english_index import store
+        from aiap_core.relation_store import confirm, set_sharing
+
+        ids = []
+        originals = ['会議の記録は監査対象。', '保管期限は四月まで。', '削除には承認が必要。']
+        for original, translation in zip(originals, ['orchid river backup', 'orchid river', 'backup']):
+            proposal = await self.call('aiap_memory_propose', text=original)
+            mid = self.core.decide(self.owner, proposal['delta_id'], True)['objects'][0]['memory_id']
+            store(self.core, self.owner, 'space:general', mid, 1, translation,
+                  translator='test', rules_version='1')
+            ids.append(mid)
+        args = ('space:general', 'related', ids[0], 1, ids[2], 1)
+        pin = self.core.preview_relation(self.owner, *args)['preview_sha256']
+        confirm(self.core, self.owner, *args, pin)
+        query = dict(query='核对会议归档', english_query='orchid river backup', relation_assist=True)
+        private = await self.call('aiap_memory_search', **query)
+        self.assertEqual([r['id'] for r in private['results']], ids)
+        self.assertEqual(private['relation_adjusted_count'], 0)
+        grant = self.core.session(self.adapter)['auth_evidence_ref']
+        set_sharing(self.core, self.owner, 'space:general', pin, grant, share=True)
+        shared = await self.call('aiap_memory_search', **query)
+        self.assertEqual((shared['english_index_count'], shared['relation_adjusted_count']), (3, 1))
+        self.assertEqual([r['id'] for r in shared['results']], [ids[0], ids[2], ids[1]])
+        promoted = shared['results'][1]
+        self.assertEqual(promoted['content'], originals[2])
+        self.assertEqual(promoted['relation_support'], {'anchor_memory_id': ids[0]})
+        self.assertNotIn('relation_support', shared['results'][0])
+
+    async def test_legacy_core_search_without_assist_and_capability_error(self):
+        from unittest.mock import patch
+        original_session = self.bound_service.session
+        def legacy_session(*args):
+            session = original_session(*args)
+            session.pop('assisted_search', None)
+            return session
+        self.assertTrue((await self.call('aiap_memory_status'))['assisted_search'])
+        with patch.object(self.bound_service, 'session', side_effect=legacy_session):
+            self.assertFalse((await self.call('aiap_memory_status'))['assisted_search'])
+            plain = await self.call('aiap_memory_search', query='work', relation_assist=False)
+            self.assertEqual(plain['results'], [])
+            for options in [{'relation_assist': True}, {'english_query': 'backup'}]:
+                with self.assertRaisesRegex(ToolError, 'E_ASSISTED_SEARCH_UNSUPPORTED'):
+                    await self.call('aiap_memory_search', query='备份', **options)
+
     async def test_task_and_legacy_candidates_require_approval_and_retain_classification(self):
         cases = [({'text': 'Hypothesis to revisit for fixture task', 'level': 'M1',
                    'memory_type': 'project-context'}, 'M1', 'project-context'),

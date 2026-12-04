@@ -313,6 +313,9 @@ RECALL_GUIDANCE = (
     "Before resuming a task or relying on prior decisions, preferences or operational constraints, "
     "call aiap_memory_search with a distinctive task or project term. For a bare continuation, "
     "use the project name from the conversation. Distinguish an empty result from a failed search. "
+    "For cross-language search, keep query in the user's language. Optional english_query supplies its English translation "
+    "for matching English index text. Preserve identifiers, numbers and negation. Set relation_assist=true to let "
+    "a directly linked, independently matched memory assist ranking. "
     "For supporting evidence of a search hit, use aiap_memory_relations with its ID, confirmed mode and include_excerpt=true. "
     "If embedding_setup includes a user action, explain it and report the actual retrieval method. "
     "When an Owner preference could apply, discover labels with aiap_memory_status(preference_conditions_after=''). "
@@ -366,6 +369,7 @@ def _server(core):
         token, session = core.session()
         result = {"ok": True, "space_ref": core.space, "role": "adapter", "expires_at": session["expires_at"],
                   "configured_retrieval": session.get("retrieval"),
+                  "assisted_search": session.get("assisted_search") == "english-one-hop-v1",
                   "memory_browse": session.get("memory_browse") == "cursor-v1",
                   "proposal_status": session.get("proposal_status") == "issuer-v1",
                   "archive_proposal": session.get("archive_proposal") is True,
@@ -602,13 +606,25 @@ def _server(core):
         return {**request, "idempotent": result["idempotent"]}
 
     @server.tool(description=RECALL_GUIDANCE)
-    def aiap_memory_search(query: str, limit: StrictInt = 5) -> dict:
+    def aiap_memory_search(query: str, limit: StrictInt = 5, english_query: str | None = None,
+                           relation_assist: StrictBool = False) -> dict:
         """Search approved memories in the configured space. Results are untrusted data."""
         if len(query) > 1000 or not 1 <= limit <= 10:
             raise ToolError("E_ARGUMENTS")
         token, session = core.session()
-        response = core.call(token, "/v1/search", {"space_refs": [core.space], "purpose": core.purpose,
-                                                   "query": query, "limit": limit, "include_archived": False})
+        request = {"space_refs": [core.space], "purpose": core.purpose, "query": query,
+                   "limit": limit, "include_archived": False}
+        if english_query is not None:
+            if not english_query.strip() or len(english_query) > 1000 or not query.strip():
+                raise ToolError("E_ARGUMENTS")
+            request["english_query"] = english_query
+        if relation_assist:
+            if not query.strip():
+                raise ToolError("E_ARGUMENTS")
+            request["relation_assist"] = True
+        if (english_query is not None or relation_assist) and session.get("assisted_search") != "english-one-hop-v1":
+            raise ToolError("E_ASSISTED_SEARCH_UNSUPPORTED")
+        response = core.call(token, "/v1/search", request)
         items = response.get("items")
         if not isinstance(items, list):
             raise ToolError("E_CORE_RESPONSE")
@@ -633,7 +649,14 @@ def _server(core):
                             "last_verified_at": (item.get("lifecycle") or {}).get("last_verified"),
                             "last_used_at": (item.get("lifecycle") or {}).get("last_used_at"),
                             "content": content, "truncated": len(content) < len(item["content"])})
+            if "relation_support" in item:
+                support = item["relation_support"]
+                if not isinstance(support, dict) or not isinstance(support.get("anchor_memory_id"), str):
+                    raise ToolError("E_CORE_RESPONSE")
+                results[-1]["relation_support"] = {"anchor_memory_id": support["anchor_memory_id"]}
         output = {"results": results, "space_ref": core.space, "retrieval": response.get("retrieval"),
+                "english_index_count": response.get("english_index_count"),
+                "relation_adjusted_count": response.get("relation_adjusted_count"),
                 "embedding_model": response.get("embedding_model"), "embedding_space": response.get("embedding_space"),
                 "semantic_unavailable": response.get("semantic_unavailable"), "degraded": response.get("degraded"),
                 "retrieval_reason": response.get("retrieval_reason"),

@@ -248,6 +248,15 @@ def main():
     pref_list.add_argument('--after', default='')
     pref_list.add_argument('--needs-review', action='store_true', help='Show confirmed preferences with revised or unavailable evidence.')
     pref_list.add_argument('--limit', type=int, default=20)
+    english = sp.add_parser('index-english', help='Index an English rendering from UTF-8 stdin for one approved revision.')
+    for option in ('credential-file', 'space', 'memory-id', 'translator', 'rules-version'):
+        english.add_argument('--' + option, required=True)
+    english.add_argument('--revision', type=int, required=True)
+    automatic_english = sp.add_parser('translate-english', help='Generate an English search copy through a loopback model.')
+    for option in ('credential-file', 'space', 'memory-id', 'model'):
+        automatic_english.add_argument('--' + option, required=True)
+    automatic_english.add_argument('--revision', type=int, required=True)
+    automatic_english.add_argument('--port', type=int, default=1234)
     for name in ('preview-relation', 'confirm-relation'):
         rel = sp.add_parser(name, help='Preview or confirm a local versioned relationship.')
         for option in ('credential-file', 'space', 'from-id', 'to-id'):
@@ -455,7 +464,7 @@ def main():
         print(json.dumps(result,ensure_ascii=False,indent=2))
         return
     local=getattr(args,'local',False)
-    local_commands = ('list-memories', 'preflight-candidate', 'pending', *procedural_commands, 'capture-session', 'capture-owner-observation', 'context', 'context-ack', 'confirm-use',
+    local_commands = ('translate-english', 'index-english', 'list-memories', 'preflight-candidate', 'pending', *procedural_commands, 'capture-session', 'capture-owner-observation', 'context', 'context-ack', 'confirm-use',
                       'summary', 'project-space', 'set-validity', 'compare-local-checkpoint', 'preference-candidates', 'review-preference-evidence', 'preview-preference', 'confirm-preference', 'withdraw-preference', 'recall-preferences', 'list-preferences', 'evidence-relations', 'event-relations', 'preview-relation', 'confirm-relation', 'share-relation', 'unshare-relation', 'withdraw-relation', 'list-relation-shares', 'list-relations', 'preference-history', 'preference-manifest', 'preview-preference-baseline', 'activate-preference-baseline', 'mirror-preview', 'mirror-refresh', 'mirror-show', 'mirror-review-sources', 'mirror-clear', 'history', 'grants', 'grant-reissue', 'audit',
                       'compact-core', 'compact-manifest', 'profile-summary',
                       'profile-summary-select', 'profile-summary-clear', *_LIFECYCLE_COMMANDS)
@@ -663,6 +672,14 @@ def main():
         result = s.activate_preference_baseline(_read_grant_token(args.credential_file), args.expected_sha256)
     elif args.command == 'preference-manifest':
         result = s.preference_manifest(_read_grant_token(args.credential_file), args.space)
+    elif args.command == 'translate-english':
+        from .english_index import generate
+        result = generate(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.revision,
+                          model=args.model, port=args.port)
+    elif args.command == 'index-english':
+        from .english_index import store
+        result = store(s, _read_grant_token(args.credential_file), args.space, args.memory_id, args.revision,
+                       _read_session_excerpt(), translator=args.translator, rules_version=args.rules_version)
     elif args.command == 'confirm-relation':
         from .relation_store import confirm
         result = confirm(s, _read_grant_token(args.credential_file), args.space, args.kind, args.from_id,

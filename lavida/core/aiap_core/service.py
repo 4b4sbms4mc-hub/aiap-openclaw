@@ -316,6 +316,7 @@ class Service:
             result = {'avatar_id':g['avatar'],'subject_ref':g['subject'],'role':g['role'],'runtime_ref':g['runtime'],'session_ref':g['session'],'auth_evidence_ref':g['id'],'purpose':g['purpose'],'space_refs':scopes,'scopes':[self._scope(c,g,s) for s in scopes],'issued_at':g['issued'],'expires_at':g['expires'],'actions':json.loads(g['actions']),'retrieval':('scoped-hybrid-cosine' if self.semantic and set(scopes)<=self.semantic.scopes else lexical.METHOD)}
             result['confirmed_relations'] = 'grant-shared-v1'
             result['confirmed_relation_excerpt'] = True
+            result['assisted_search'] = 'english-one-hop-v1'
             result['memory_browse'] = 'cursor-v1'
             result['proposal_admission'] = 'checked-v1'
             result['proposal_revision'] = True
@@ -594,7 +595,8 @@ class Service:
             return {'space_ref': space, 'items': items, 'next_after': next_after}
 
     def search(self,token,body,context=False):
-        if self.semantic is not None and not context:
+        assisted = isinstance(body, dict) and ('english_query' in body or 'relation_assist' in body)
+        if not context and (self.semantic is not None or assisted):
             from .semantic import semantic_search
             return semantic_search(self,token,body)
         result = self._literal_search(token, body, context)
@@ -1527,14 +1529,8 @@ class Service:
                     and self._memory_validity(record, now) == 'current', 'E_NOT_FOUND', 404)
             require(record['revision'] == revision, 'E_VERSION_CONFLICT', 409)
             endpoints.append({'memory_id': mid, 'revision': revision, 'level': record['level']})
-        if kind == 'related':
-            endpoints.sort(key=lambda endpoint: endpoint['memory_id'])
-        else:
-            levels = tuple(endpoint['level'] for endpoint in endpoints)
-            require(levels == {'contains': ('M2', 'M1'), 'applies': ('M1', 'M2'), 'derived-from': ('M1', 'M2')}[kind],
-                    'E_RELATION_LEVEL', 422)
-        relation = {'avatar_id': owner['avatar'], 'scope': scope, 'kind': kind,
-                    'from': endpoints[0], 'to': endpoints[1]}
+        from .relation_store import relation_document
+        relation = relation_document(owner['avatar'], scope, kind, *endpoints)
         return {'status': 'preview', 'relation': relation, 'preview_sha256': digest(relation)}
 
 
@@ -2121,6 +2117,8 @@ class Service:
         with self.tx() as connection:
             grant, row = self._deletion_target(connection, token, body)
             avatar, memory_id, revision = grant['avatar'], row['id'], row['revision']
+            from .english_index import purge
+            purge(self, connection, avatar, row['space'], memory_id)
             delta_ids, view_ids = self._deletion_dependencies(connection, avatar, memory_id)
             audit_id = self._audit(connection, avatar, row['space'], 'memory-deleted', memory_id, grant['id'])
             tombstone = {

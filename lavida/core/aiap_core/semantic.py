@@ -180,7 +180,19 @@ class Semantic(VectorRanker):
 
 def semantic_search(service,token,body, *, preference_evidence=False):
     """Authorize before embedding; recheck grant, epoch and full scoped snapshot after I/O."""
+    english_query = None
+    relation_assist = False
+    if isinstance(body, dict) and not preference_evidence:
+        body = body.copy()
+        if 'english_query' in body:
+            english_query = body.pop('english_query')
+            require(isinstance(english_query, str) and english_query.strip() and len(english_query) <= 1000)
+        relation_assist = body.pop('relation_assist', False)
+        require(type(relation_assist) is bool)
+    enhanced = english_query is not None or relation_assist
     levels = search_levels(body)
+    if enhanced:
+        require(body['query'].strip() and isinstance(body['space_refs'], list) and len(body['space_refs']) == 1)
     limit = body.get('limit', 20)
     scopes=body['space_refs']
     def snapshot(batch=None):
@@ -207,7 +219,37 @@ def semantic_search(service,token,body, *, preference_evidence=False):
             return namespace,records
     namespace,records=snapshot()
     engine=service.semantic
+    depth = max(60, limit + 1)
+
+    def finish(ranked, more, method):
+        if not enhanced:
+            items = ranked[:limit]
+            return dict(items=items, count=len(items), possibly_more=more or len(ranked)>limit,
+                        retrieval=method, space_refs=scopes)
+        from . import english_index, relation_store
+        from .assisted_search import rank_text
+        ranked, additional, copies, protected = rank_text(service, namespace[0], scopes[0], records, ranked,
+                                                         body['query'], english_query, depth)
+        more = more or additional
+        latest_namespace, latest = snapshot()
+        require(latest_namespace == namespace and digest(latest) == digest(records), 'E_SEARCH_STATE_CHANGED', 409)
+        if english_query is not None:
+            require(copies == english_index.current(service, namespace[0], scopes[0], latest),
+                    'E_SEARCH_STATE_CHANGED', 409)
+        promoted = {}
+        if relation_assist:
+            ranked, promoted = relation_store.rerank_one_hop(service, token, scopes[0], body['purpose'],
+                                                             ranked, protected_ids=protected)
+        items = [dict(r, relation_support={'anchor_memory_id': promoted[r['memory_id']]})
+                 if r['memory_id'] in promoted else r for r in ranked[:limit]]
+        return dict(items=items, count=len(items), possibly_more=more or len(ranked)>limit, retrieval=method,
+                    space_refs=scopes, english_index_count=len(copies),
+                    relation_adjusted_count=sum('relation_support' in item for item in items))
+
     def literal_result():
+        if enhanced:
+            ranked, more, method = lexical.rank(records, body['query'], depth)
+            return finish(ranked, more, method)
         if not preference_evidence:
             return service._literal_search(token, body)
         ranked, more, method = lexical.rank(records, body['query'], limit)
@@ -239,7 +281,6 @@ def semantic_search(service,token,body, *, preference_evidence=False):
         expected = signature if batch is None else digest(batch)
         require(current==namespace and digest(objects)==expected,'E_SEARCH_STATE_CHANGED',409)
     try:
-        depth = max(60, limit + 1)
         semantic = engine.rank(body['query'], records, namespace, guard, depth)
         match_ranks = {} if preference_evidence else None
         rank_offset = engine.fusion_rank_offset
@@ -253,8 +294,9 @@ def semantic_search(service,token,body, *, preference_evidence=False):
             result['embedding_setup'] = setup()
         return result
     guard()
-    items = ranked[:limit]
+    result = finish(ranked, False, 'scoped-hybrid-cosine')
+    items = result['items']
     if preference_evidence:
         items = [dict(record, match_ranks=match_ranks[record['memory_id']]) for record in items]
-    return {'items':items,'count':len(items),'possibly_more':len(ranked)>limit,'retrieval':'scoped-hybrid-cosine','retrieval_reason':'hybrid-ranked','space_refs':scopes,'semantic_enabled':True,'degraded':False,'embedding_model':engine.model,'embedding_space':engine.embedding_space(),
+    return {**result,'items':items,'retrieval_reason':'hybrid-ranked','space_refs':scopes,'semantic_enabled':True,'degraded':False,'embedding_model':engine.model,'embedding_space':engine.embedding_space(),
             'fusion':'reciprocal-rank','fusion_rank_offset':rank_offset,'lexical_retrieval':lexical_method}

@@ -8,7 +8,12 @@ with tempfile.TemporaryDirectory() as tmp:
     owner=json.loads((p/'owner-credentials.json').read_text())
     for space,text in [('space:work','BUSINESS_CLASS work preference'),('space:life','ECONOMY_CLASS private preference')]:
         q=proposal(s.session(owner['token']),space,text)
-        d=s.propose(owner['token'],q);s.decide(owner['token'],d['delta_id'],True)
+        d=s.propose(owner['token'],q);decision=s.decide(owner['token'],d['delta_id'],True)
+        if space == 'space:work':
+            from aiap_core.english_index import store
+            mid = decision['objects'][0]['memory_id']
+            store(s, owner['token'], space, mid, 1, 'preferred airline seating',
+                  translator='fixture', rules_version='1')
     for runtime, statement in [('openclaw-work', 'Review the plan'), ('openclaw-work', 'Check the schedule'), ('unlisted', 'Private default')]:
         fields=dict(statement=statement, condition='Release', exception='Local experiment', runtimes=[runtime])
         pin=s.preview_preference(owner['token'], 'space:work', **fields)['preview_sha256']
