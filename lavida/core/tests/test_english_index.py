@@ -130,7 +130,7 @@ class EnglishIndexTests(unittest.TestCase):
                 self.assertFalse(received)
                 result = english_index.generate(self.s, self.owner, 'space:work', mid, 1, **kwargs)
                 self.assertEqual(result['translator'], model)
-                self.assertEqual(result['rules_version'], 'source-to-english-v1')
+                self.assertEqual(result['rules_version'], 'source-to-english-v2')
                 path, request = received[0]
                 self.assertEqual(path, '/v1/chat/completions')
                 self.assertEqual(json.loads(request['messages'][1]['content']), text)
