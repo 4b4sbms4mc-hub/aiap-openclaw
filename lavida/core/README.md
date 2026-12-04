@@ -1,5 +1,9 @@
 
 
+## Local Core 1.1.0-rc.3
+
+This candidate pairs with Memory MCP 0.4.0rc3. It combines original memory retrieval with revision-bound English search copies generated under controlled-English rules v2. Direct relationship assistance is optional and off by default. See the [cross-language retrieval guide](../../aiap-core/README.md#cross-language-retrieval-baseline) for generation and rule-version inspection.
+
 ## Local Core 1.1.0-rc.2
 
 This candidate pairs with Memory MCP 0.4.0rc2. It adds version-bound memory relationships, multi-event provenance, and grant-specific sharing. Back up the complete private Core directory to include relation files and grant assignments. Signed checkpoints and database-only restores omit the per-space graph files.
