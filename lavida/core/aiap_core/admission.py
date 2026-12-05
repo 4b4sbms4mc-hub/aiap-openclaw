@@ -86,5 +86,6 @@ def pending_text_key(envelope):
         return None
     # The opt-in declares the new record ID and local input reference disposable until approval.
     candidate = {k: v for k, v in memory.items() if k not in ('memory_id', 'source')}
+    candidate['content'] = normalize_text(memory['content'])
     metadata = {k: v for k, v in change.items() if k not in ('change_id', 'candidate', 'evidence')}
     return candidate, metadata

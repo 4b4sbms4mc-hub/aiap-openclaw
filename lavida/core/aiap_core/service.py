@@ -2026,7 +2026,8 @@ class Service:
     def _approval_records(self, connection, owner, pending, envelope, *, allow_lifecycle):
         issuer = self._grant(connection, ident=pending['issuer'])
         records = self._validate_delta(connection, issuer, envelope, allow_lifecycle=allow_lifecycle)
-        if LOCAL_ADMISSION_EXTENSION in envelope['delta'].get('extensions', {}):
+        extensions = envelope['delta'].get('extensions', {})
+        if LOCAL_ADMISSION_EXTENSION in extensions or extensions.get('x-aiap-local-pending-text-v1') is True:
             for candidate, _ in records:
                 require(self._approval_duplicate(connection, owner['avatar'], candidate) is None,
                         'E_DUPLICATE_MEMORY', 409)

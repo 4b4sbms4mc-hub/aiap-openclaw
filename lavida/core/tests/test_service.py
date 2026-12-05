@@ -1650,6 +1650,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.search(), [])
         self.assertEqual(self.s.pending_proposals(self.owner)['proposals'], [])
 
+    def test_local_text_normalization_and_approval_dedup(self):
+        original = ' 同名内容 '
+        first = self.s.propose(self.work, self.draft(original))['delta_id']
+        for text in ('同名内容', ' 同名内容', '同名内容 ', '  同名内容  ', '\t同名内容\n'):
+            self.assertEqual(self.s.propose(self.work, self.draft(text))['delta_id'], first)
+        other = self.s.issue_grant(['space:work'], 'work-task', 'another-runtime')['token']
+        second = self.s.propose(other, self.draft('同名内容', token=other))['delta_id']
+        self.assertNotEqual(first, second)
+        self.s.decide(self.owner, first, True)
+        self.fault('E_DUPLICATE_MEMORY', lambda: self.s.decide(self.owner, second, True))
+        later = self.s.propose(self.work, self.draft('同名内容'))['delta_id']
+        self.fault('E_DUPLICATE_MEMORY', lambda: self.s.decide(self.owner, later, True))
+        self.assertEqual([r['content'] for r in self.search()], [original])
+
     def test_legacy_text_client_coalesces_only_matching_pending_adds(self):
         def submit(_):
             return self.s.propose(self.work, self.draft('same note'))
