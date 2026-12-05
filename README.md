@@ -12,6 +12,8 @@ AIAP is a runtime-neutral protocol for user-controlled AI state. This repository
 | AIAP Memory MCP | 0.3.8 | Local Core and optional authenticated DSH automatic proposals |
 | Legacy Agent Plugins bundle | 0.3.0 | AIAP object inspection and MCP validation tools |
 
+Current prerelease: [Core 1.1.0rc4 and Memory MCP 0.4.0rc3](https://github.com/4b4sbms4mc-hub/aiap-openclaw/releases/tag/aiap-core-v1.1.0-rc.4).
+
 ## Edition licensing · 版本许可
 
 | Edition | Software license |

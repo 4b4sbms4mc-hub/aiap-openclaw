@@ -1,5 +1,9 @@
 
 
+## Local Core 1.1.0-rc.4
+
+This candidate pairs with Memory MCP 0.4.0rc3. Core rejects blank and NUL-containing memory text and excludes such historical records from recall. Repeated equivalent simple text additions from the local text client reuse the pending proposal within the same grant and scope. The retrieval baseline combines lexical search with English search copies. System and local embedding providers are opt-in.
+
 ## Local Core 1.1.0-rc.3
 
 This candidate pairs with Memory MCP 0.4.0rc3. It combines original memory retrieval with revision-bound English search copies generated under controlled-English rules v2. Direct relationship assistance is optional and off by default. See the [cross-language retrieval guide](../../aiap-core/README.md#cross-language-retrieval-baseline) for generation and rule-version inspection.
