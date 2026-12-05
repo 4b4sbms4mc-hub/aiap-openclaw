@@ -85,6 +85,8 @@ Local hybrid search accepts `--fusion-rank-offset 0` to give the first few resul
 
 Search reports the actual retrieval method for the request. On a Core with retrieval diagnostics, `retrieval_reason` distinguishes `hybrid-ranked`, `embedding-not-configured`, `scope-not-enabled`, `empty-query`, `no-eligible-records`, and `embedding-unavailable`. A provider failure sets `degraded` to true and supplies its error code in `semantic_unavailable`. When an older Core omits a diagnostic, MCP returns null for that field.
 
+For a lexical baseline in local MCP mode, omit both `--system-embedding-language` and `--embedding-url` and compare the same queries with the same English copies. Enabling an encoder adds cosine candidates to reciprocal-rank fusion. A loaded model or a cosine above the inclusion threshold is not a calibrated relevance estimate. Evaluate top-one and top-three recall as well as unrelated queries for each language and encoder before enabling it for a workspace.
+
 ### Cross-language retrieval baseline
 
 The baseline combines the approved original with a machine-translated English search copy. The Owner can generate an English search copy for an approved memory. Obtain the current memory ID and revision from a browse or search result. Set the shell variables below to the local Core directory, private Owner credential file, memory ID, revision and model ID served by a loopback OpenAI-compatible server.
@@ -133,7 +135,7 @@ Core returns `ready-to-propose`, `duplicate`, `review-revision`, or `insufficien
 
 Clients can use `POST /v1/deltas/propose-checked` to submit one regular memory change in one space. Send `{"envelope": existing_state_delta_envelope, "trigger": "user-request"}`. Core repeats the same checks and inserts the pending candidate in one SQLite transaction. A response with `submitted: false` carries the preflight decision and adds no proposal. A new entry with related matches needs an explicit revision target or a repeat with `confirm_new: true` to keep the entries separate. The flag records the caller's choice and provides no approval.
 
-The checked endpoint preserves proposal idempotency for identical retries and records the declared trigger for Owner review. Pending proposals from other adapters remain private. The original `/v1/deltas/propose` endpoint remains available to existing clients.
+The checked endpoint preserves proposal idempotency for identical retries and records the declared trigger for Owner review. Pending proposals from other adapters remain private. Replaying an identical envelope and delta ID retrieves its existing status. The local text client also coalesces concurrent or repeated simple adds while an equivalent proposal is pending under the same grant and scope. Use the returned delta ID for review and the approval receipt for the accepted memory ID. Explicit target IDs, separately attributed evidence, and arbitrary raw envelopes retain their own identities. Raw API clients can retry their original envelope to preserve request idempotency.
 
 Memory MCP and La Vida's manual proposal tool use checked submission when Core advertises `proposal_admission: checked-v1` in its session. Use `aiap_memory_status` to check the mode. The proposal tool can report duplicates and possible revisions directly, and returns the matching memory IDs and revisions. If the user explicitly asks to keep a related entry separately, pass `confirm_new: true`. Older Core installations use the original pending-proposal flow.
 

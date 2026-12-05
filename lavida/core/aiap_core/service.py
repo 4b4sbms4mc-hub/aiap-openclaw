@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
 from . import lexical
-from .contracts import Fault,require,validate,canonical,digest,b64,unb64,exact,names,search_levels
+from .contracts import Fault,require,validate,canonical,digest,b64,unb64,exact,names,search_levels,valid_memory_text
 
 def uid(prefix):return prefix+str(uuid.uuid4())
 def stamp(dt):return dt.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00','Z')
@@ -854,7 +854,7 @@ class Service:
         for ch in d['changes']:
             require(ch['domain']==domain and ch['operation'] in ('add','update'),'E_OPERATION_UNSUPPORTED',422)
             b=by[ch['change_id']];m=ch['candidate'];validate('memory-record',m)
-            require(isinstance(m['content'],str) and 0<len(m['content'])<=16000,'E_OPERATION_UNSUPPORTED',422)
+            require(valid_memory_text(m['content']),'E_OPERATION_UNSUPPORTED',422)
             require(m['derived_from']==[], 'E_OPERATION_UNSUPPORTED',422)
             require(m['status']=='candidate' and m['level'] in ('M1','M2','M3'),'E_OPERATION_UNSUPPORTED',422)
             require(0<len(m['memory_id'])<=200 and m['memory_id']==b['target_object_id'])
@@ -969,6 +969,16 @@ class Service:
                 return {'delta_id': delta_id, 'status': prior['status'], 'idempotent': True}
 
             records = self._validate_delta(connection, grant, envelope, allow_lifecycle=allow_lifecycle)
+            if trigger is None and extensions.get('x-aiap-local-pending-text-v1'):
+                from .admission import pending_text_key
+                key = pending_text_key(envelope)
+                if key is not None:
+                    pending = connection.execute(
+                        "SELECT id, body FROM deltas WHERE avatar=? AND issuer=? AND scopes=? AND status='proposed' ORDER BY id",
+                        (grant['avatar'], grant['id'], encode(scopes)))
+                    for row in pending:
+                        if pending_text_key(json.loads(row['body'])) == key:
+                            return {'delta_id': row['id'], 'status': 'proposed', 'idempotent': True}
             if trigger is not None:
                 (candidate, previous), = records
                 request = {'space_ref': scopes[0], 'purpose': purpose, 'text': candidate['content'],
@@ -1040,7 +1050,7 @@ class Service:
         return 'expired' if expiry is not None and now >= parse(expiry) else 'current'
 
     def current_memory(self, memory):
-        return self._memory_validity(memory, self.now()) == 'current'
+        return valid_memory_text(memory['content']) and self._memory_validity(memory, self.now()) == 'current'
 
     def set_memory_validity(self, token, space, memory_id, revision, *, expires_at=None,
                             successor_id=None, successor_revision=None, clear_expiry=False):

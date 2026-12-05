@@ -14,7 +14,9 @@ class ServiceTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def draft(self,text='work fact',space='space:work',token=None,**kwargs):return proposal(self.s.session(token or self.work),space,text,**kwargs)
     def add(self,text='work fact',space='space:work',token=None,**kwargs):
-        p=self.draft(text,space,token,**kwargs);t=token or self.work;r=self.s.propose(t,p);self.s.decide(self.owner,r['delta_id'],True);return p['bindings'][0]['target_object_id']
+        t = token or self.work
+        pending = self.s.propose(t, self.draft(text, space, token, **kwargs))
+        return self.s.decide(self.owner, pending['delta_id'], True)['objects'][0]['memory_id']
     def search(self,token=None,space='space:work',**kwargs):
         t=token or self.work;return self.s.search(t,{'space_refs':[space],'purpose':self.s.session(t)['purpose'],'query':'',**kwargs})['items']
     def fault(self,code,call):
@@ -1637,6 +1639,29 @@ class ServiceTests(unittest.TestCase):
         p=self.draft();p['delta']['changes'][0]['domain']='aiap.identity';self.fault('E_OPERATION_UNSUPPORTED',lambda:self.s.propose(self.work,p))
     def test_no_outbound_embedding_authorization(self):
         p=self.draft();p['request']['processor_refs']=['ollama'];self.fault('E_DENIED',lambda:self.s.propose(self.work,p))
+    def test_memory_text_boundary_and_legacy_recall(self):
+        for text in ('   ', '\n\t', '　', 'a\x00b', 'x' * 16001):
+            self.fault('E_OPERATION_UNSUPPORTED', lambda: self.s.propose(self.work, self.draft(text)))
+        text = ' ' + '字' * 15998 + '\n'
+        ident = self.add(text)
+        self.assertEqual(self.search()[0]['content'], text)
+        with self.s.tx() as db:
+            db.execute("UPDATE memories SET body=json_set(body,'$.content',?) WHERE id=?", ('  ', ident))
+        self.assertEqual(self.search(), [])
+        self.assertEqual(self.s.pending_proposals(self.owner)['proposals'], [])
+
+    def test_legacy_text_client_coalesces_only_matching_pending_adds(self):
+        def submit(_):
+            return self.s.propose(self.work, self.draft('same note'))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(submit, range(2))
+        self.assertEqual(a['delta_id'], b['delta_id'])
+        self.assertEqual({a['idempotent'], b['idempotent']}, {False, True})
+        for options in (dict(pinned=True), dict(level='M1'), dict(memory_id='mem:explicit')):
+            self.assertNotEqual(self.s.propose(self.work, self.draft('same note', **options))['delta_id'], a['delta_id'])
+        self.s.decide(self.owner, a['delta_id'], False)
+        self.assertNotEqual(submit(None)['delta_id'], a['delta_id'])
+
     def test_duplicate_proposal_idempotent(self):
         p=self.draft();self.s.propose(self.work,p);self.assertTrue(self.s.propose(self.work,p)['idempotent'])
     def test_same_id_different_body(self):

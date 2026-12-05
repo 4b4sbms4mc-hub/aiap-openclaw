@@ -67,3 +67,24 @@ def comparison_score(query_terms, text):
     if overlap < 2:
         return 0
     return overlap / len(query_terms | record_terms)
+
+
+def pending_text_key(envelope):
+    """Match simple adds from the text client, retaining substantive candidate metadata."""
+    delta = envelope['delta']
+    if delta.get('extensions') != {'x-aiap-local-pending-text-v1': True} or len(delta['changes']) != 1:
+        return None
+    change, = delta['changes']
+    memory = change['candidate']
+    source = memory['source']
+    if (change['operation'] != 'add' or change['domain'] != 'aiap.memory'
+            or source.get('source_type') != 'explicit-user'
+            or set(source) != {'source_ref', 'source_type'}
+            or not re.fullmatch(r'evidence:local-input:[0-9a-f-]{36}', source['source_ref'])
+            or change.get('evidence') != [{'source_ref': source['source_ref']}]
+            or envelope['bindings'][0]['source_refs'] != [source['source_ref']]):
+        return None
+    # The opt-in declares the new record ID and local input reference disposable until approval.
+    candidate = {k: v for k, v in memory.items() if k not in ('memory_id', 'source')}
+    metadata = {k: v for k, v in change.items() if k not in ('change_id', 'candidate', 'evidence')}
+    return candidate, metadata

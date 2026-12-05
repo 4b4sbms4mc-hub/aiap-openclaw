@@ -10,7 +10,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .contracts import Fault, b64, canonical, digest, exact, require, unb64, validate
+from .contracts import Fault, b64, canonical, digest, exact, require, unb64, validate, valid_memory_text
 from .recovery_checkpoint import manifest, read_file, strict_json
 from .service import parse, save_private, stamp
 
@@ -68,7 +68,7 @@ def export_memory(service, token, source_space, target_space, target_enrollment,
             require(memory['memory_id'] == record['id'] and memory['scope'] == source_scope == ref['scope']
                     and record['revision'] == memory['revision'] == ref['version']
                     and digest(memory) == ref['sha256'], 'E_INTEGRITY')
-            require(memory['status'] == 'active' and isinstance(memory['content'], str)
+            require(memory['status'] == 'active' and valid_memory_text(memory['content'])
                     and not memory['derived_from'] and not memory.get('extensions'), 'E_OPERATION_UNSUPPORTED')
             memories.append({field: memory[field] for field in ('memory_id', 'revision', 'content', 'level')})
         deleted_rows = connection.execute(
@@ -140,7 +140,7 @@ def _verify_bundle(path, source_enrollment, now):
                         and type(record['revision']) is int and record['revision'] > 0)
                 identifiers.add(ident)
                 if fields:
-                    require(isinstance(record['content'], str) and 0 < len(record['content']) <= 16000
+                    require(valid_memory_text(record['content'])
                             and record['level'] in ('M1', 'M2', 'M3'))
         return payload
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, InvalidSignature):

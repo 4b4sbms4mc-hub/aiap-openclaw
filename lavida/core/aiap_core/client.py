@@ -31,4 +31,8 @@ def proposal(session,space,text,*,memory_id=None,old=None,pinned=None,source_typ
             m[field] = copy.deepcopy(old[field])
     q={'request_id':'request:'+new_id('request'),'authenticated_subject_ref':session['subject_ref'],'auth_evidence_ref':session['auth_evidence_ref'],'avatar_id':session['avatar_id'],'session_ref':session['session_ref'],'runtime_ref':session['runtime_ref'],'space_refs':[space],'action':'write','purpose':session['purpose'],'processor_refs':[],'issued_at':session['issued_at'],'expires_at':session['expires_at']}
     did='aiap:state-delta:'+new_id('delta');cid='change:'+new_id('change')
-    return {'profile_version':'0.1-draft','request':q,'delta':{'schema_version':'0.1','delta_id':did,'avatar_id':session['avatar_id'],'runtime_id':session['runtime_ref'],'created_at':now,'changes':[{'change_id':cid,'domain':'aiap.memory','operation':'update' if old else 'add','candidate':m,'confidence':m['confidence'],'evidence':[{'source_ref':source}],'requires_user_confirmation':True}],'status':'proposed'},'bindings':[{'change_id':cid,'target_object_id':mid,'scope':scope,'base_revision':old['revision'] if old else 0,'source_refs':[source],'confirmation_ref':None}]}
+    envelope = {'profile_version':'0.1-draft','request':q,'delta':{'schema_version':'0.1','delta_id':did,'avatar_id':session['avatar_id'],'runtime_id':session['runtime_ref'],'created_at':now,'changes':[{'change_id':cid,'domain':'aiap.memory','operation':'update' if old else 'add','candidate':m,'confidence':m['confidence'],'evidence':[{'source_ref':source}],'requires_user_confirmation':True}],'status':'proposed'},'bindings':[{'change_id':cid,'target_object_id':mid,'scope':scope,'base_revision':old['revision'] if old else 0,'source_refs':[source],'confirmation_ref':None}]}
+
+    if old is None and memory_id is None and id_namespace is None and source_type == 'explicit-user':
+        envelope['delta']['extensions'] = {'x-aiap-local-pending-text-v1': True}
+    return envelope

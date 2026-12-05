@@ -31,6 +31,10 @@ def exact(data,required,optional=()):
 def names(values):return isinstance(values,list) and 0<len(values)<=16 and all(isinstance(x,str) and 0<len(x)<=200 for x in values) and len(set(values))==len(values)
 
 
+def valid_memory_text(text):
+    return isinstance(text, str) and len(text) <= 16000 and bool(text.strip()) and '\x00' not in text
+
+
 def search_levels(body):
     """Validate a recall request and return the memory levels visible to this query."""
     exact(body, ['space_refs', 'purpose', 'query'], ['include_archived', 'limit', 'level'])
