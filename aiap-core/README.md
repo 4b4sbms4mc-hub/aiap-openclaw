@@ -89,7 +89,7 @@ For a lexical baseline in local MCP mode, omit both `--system-embedding-language
 
 ### Cross-language retrieval baseline
 
-The baseline combines the approved original with a machine-translated English search copy. The Owner can generate an English search copy for an approved memory. Obtain the current memory ID and revision from a browse or search result. Set the shell variables below to the local Core directory, private Owner credential file, memory ID, revision and model ID served by a loopback OpenAI-compatible server.
+The default local retrieval policy is lexical search over the original plus an English retrieval channel. Leave both embedding options unset for this policy. When available, pass the English translation of the query (the original query itself for English) in `english_query`. Approved memories with a current English copy can match that translation. Without a copy the English channel searches the original text. System embeddings and explicitly configured local embedding servers are optional. The Owner can generate an English search copy for an approved memory. Obtain the current memory ID and revision from a browse or search result. Set the shell variables below to the local Core directory, private Owner credential file, memory ID, revision and model ID served by a loopback OpenAI-compatible server.
 
 ```sh
 python -m aiap_core --data-dir "$AIAP_DATA_DIR" translate-english \
