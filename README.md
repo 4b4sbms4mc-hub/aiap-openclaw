@@ -12,6 +12,15 @@ AIAP is a runtime-neutral protocol for user-controlled AI state. This repository
 | AIAP Memory MCP | 0.3.8 | Local Core and optional authenticated DSH automatic proposals |
 | Legacy Agent Plugins bundle | 0.3.0 | AIAP object inspection and MCP validation tools |
 
+## Edition licensing · 版本许可
+
+| Edition | Software license |
+|---|---|
+| Single-user edition and shared Core · 单人版及共享 Core | Open source under [Apache-2.0](LICENSE-CODE), including commercial use. 开源，允许商用。 |
+| Official multi-user extensions for families or organizations · 官方家庭或组织多人扩展 | Source available under [PolyForm Noncommercial 1.0.0](LICENSE-MULTIUSER) for permitted uses. Commercial use requires a separate written license from the author. 源码公开，非商业免费，商业使用需与作者另行签订书面许可。 |
+
+The multi-user policy applies to extensions explicitly marked in their source and release packages. See the [license map and commercial licensing contact](LICENSE).
+
 ## Single-owner local Core 1.0
 
 [Installation](aiap-core/README.md#fresh-dsh-installation-with-a-local-core) · [Compatibility, offline use and upgrade](lavida/core/LOCAL-1.0.md)
@@ -67,7 +76,7 @@ The existing root `plugin.json`, `mcp.json`, `bin/`, `skills/` and embedded `aia
 The authoritative protocol repository is [ai-avatar-protocol](https://github.com/4b4sbms4mc-hub/ai-avatar-protocol).
 AIAP protocol, whitepaper, Core Service, plugin and legacy-bundle versions are independent. OpenClaw is a reference integration target.
 
-Code, schemas, examples and tests: Apache-2.0.
+The edition licensing table above identifies the terms for software. Schemas, examples and tests default to Apache-2.0.
 Whitepapers, specifications and prose documentation: CC BY 4.0.
 Existing [license map](LICENSE), [open-standard policy](OPEN-STANDARD-POLICY.md), [IP policy](IP-POLICY.md) and [trademark policy](TRADEMARK.md) remain in force.
 

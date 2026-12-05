@@ -3,7 +3,7 @@
 
 ## 1. Copyright
 
-Code, Schemas, examples, SDKs, tests, and reference implementations are licensed under Apache-2.0.
+Code, Schemas, examples, SDKs, tests, and reference implementations default to Apache-2.0. The single-user edition and shared Core use Apache-2.0. Explicitly marked official multi-user extensions follow the noncommercial or separate written commercial terms in the [license map](LICENSE).
 
 Whitepapers, specifications, and prose documentation are licensed under CC BY 4.0 unless otherwise stated.
 

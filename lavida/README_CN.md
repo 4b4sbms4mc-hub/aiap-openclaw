@@ -30,6 +30,6 @@
 1. [全新安装及闭环演示](docs/INSTALL_CN.md)：新建独立数据，不操作现有 NAS 数据卷。
 2. [验证范围](docs/VALIDATION.md)：区分真实 Gateway HTTP 新安装/恢复、本地测试、既有 NAS 实测与 Docker/NAS 待测。
 3. [Release 说明草稿](docs/RELEASE_NOTES.md)：使用独立 tag `lavida-openclaw-v0.3.5`，避免覆盖协议 `v0.3.0`。
-4. [许可范围](LICENSE_SCOPE.md)：代码 Apache-2.0，文档 CC BY 4.0，保留原有商标政策。
+4. [许可范围](LICENSE_SCOPE.md)：单人版及共享 Core 开源，采用 Apache-2.0；文档采用 CC BY 4.0。官方多人扩展源码公开，非商业免费，商业使用需另行取得作者书面授权，详见[仓库许可说明](../LICENSE)，保留原有商标政策。
 
 此包不含个人记忆、运行数据库、凭证、私钥、NAS 备份或 OpenClaw 完整宿主源码。SHA256SUMS 是完整性校验，不是发布者签名。

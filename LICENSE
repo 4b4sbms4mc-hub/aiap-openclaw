@@ -2,13 +2,22 @@
 
 Copyright 2026 Wang Lu.
 
-This repository contains materials under different open licenses.
+This map identifies the terms for each edition and material type.
 
 ## Software, JSON Schemas, examples, SDKs, tests, and reference implementations
-Licensed under the **Apache License 2.0**.
+The single-user edition and shared Core are open source under the **Apache License 2.0**. This is also the default for repository software, except for explicitly designated official multi-user extensions.
 See `LICENSE-CODE`.
 
 SPDX identifier: `Apache-2.0`
+
+## Official multi-user extensions (family or organization editions)
+
+For each official multi-user extension explicitly designated in its directory or package license notice, the author offers the covered extension code under either:
+
+- **PolyForm Noncommercial License 1.0.0** (`PolyForm-Noncommercial-1.0.0`). See the full terms in `LICENSE-MULTIUSER`, including permitted personal and organizational uses.
+- A **separate written commercial license** agreed with the author for commercial use. To request terms, contact the project maintainer Wang Lu through the GitHub repository.
+
+Each extension release should identify its covered files and carry its license notice and terms. Shared Apache-licensed components retain their own notices when bundled. Earlier releases are governed by the terms distributed with them. The open protocol remains available for independent implementation under the published Open Standard Policy.
 
 ## Whitepapers, protocol specifications, governance documentation, and other prose documentation
 Licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)** unless a file states otherwise.
