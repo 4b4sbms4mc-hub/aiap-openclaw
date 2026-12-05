@@ -961,12 +961,23 @@ class Service:
             self._allow(grant, scopes, 'write', purpose)
             if trigger is not None:
                 self._allow(grant, scopes, 'read', purpose)
-            prior = connection.execute('SELECT * FROM deltas WHERE avatar=? AND id=?',
-                                       (grant['avatar'], delta_id)).fetchone()
+            # Coalesced requests have their own payload hash, but follow the canonical
+            # proposal's live status through approval, rejection and invalidation.
+            alias_key = 'pending-text-alias:' + digest([grant['avatar'], delta_id])
+            alias_row = connection.execute('SELECT value FROM meta WHERE key=?', (alias_key,)).fetchone()
+            canonical_id = delta_id
+            if alias_row is not None:
+                alias = json.loads(alias_row['value'])
+                require(alias['issuer'] == grant['id'], 'E_DENIED', 403)
+                require(alias['payload_hash'] == payload_hash, 'E_IDEMPOTENCY_CONFLICT', 409)
+                canonical_id = alias['delta_id']
+            prior = connection.execute('SELECT issuer, payload_hash, status FROM deltas WHERE avatar=? AND id=?',
+                                       (grant['avatar'], canonical_id)).fetchone()
+            require(alias_row is None or prior is not None, 'E_STORAGE', 500)
             if prior:
                 require(prior['issuer'] == grant['id'], 'E_DENIED', 403)
-                require(prior['payload_hash'] == payload_hash, 'E_IDEMPOTENCY_CONFLICT', 409)
-                return {'delta_id': delta_id, 'status': prior['status'], 'idempotent': True}
+                require(alias_row is not None or prior['payload_hash'] == payload_hash, 'E_IDEMPOTENCY_CONFLICT', 409)
+                return {'delta_id': canonical_id, 'status': prior['status'], 'idempotent': True}
 
             records = self._validate_delta(connection, grant, envelope, allow_lifecycle=allow_lifecycle)
             if trigger is None and extensions.get('x-aiap-local-pending-text-v1'):
@@ -978,6 +989,8 @@ class Service:
                         (grant['avatar'], grant['id'], encode(scopes)))
                     for row in pending:
                         if pending_text_key(json.loads(row['body'])) == key:
+                            alias = {'issuer': grant['id'], 'payload_hash': payload_hash, 'delta_id': row['id']}
+                            connection.execute('INSERT INTO meta VALUES(?,?)', (alias_key, encode(alias)))
                             return {'delta_id': row['id'], 'status': 'proposed', 'idempotent': True}
             if trigger is not None:
                 (candidate, previous), = records

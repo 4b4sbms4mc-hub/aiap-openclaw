@@ -1664,6 +1664,26 @@ class ServiceTests(unittest.TestCase):
         self.fault('E_DUPLICATE_MEMORY', lambda: self.s.decide(self.owner, later, True))
         self.assertEqual([r['content'] for r in self.search()], [original])
 
+    def test_coalesced_envelope_replays_follow_owner_decision(self):
+        other = self.s.issue_grant(['space:work'], 'work-task', 'other-runtime')['token']
+        for approved, final in ((True, 'accepted'), (False, 'rejected')):
+            text = 'Synthetic replay ' + final
+            primary = self.s.propose(self.work, self.draft(text))['delta_id']
+            alias = self.draft(' ' + text)
+            def replay(_):
+                return self.s.propose(self.work, alias)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual([r['delta_id'] for r in pool.map(replay, range(2))], [primary, primary])
+            self.s.decide(self.owner, primary, approved)
+            self.s = Service(self.tmp.name, clock=lambda: self.now)
+            self.assertEqual(replay(None), {'delta_id': primary, 'status': final, 'idempotent': True})
+            changed = copy.deepcopy(alias)
+            changed['delta']['changes'][0]['candidate']['content'] += ' changed'
+            self.fault('E_IDEMPOTENCY_CONFLICT', lambda: self.s.propose(self.work, changed))
+            self.fault('E_DENIED', lambda: self.s.propose(other, alias))
+            self.assertEqual(self.s.pending_proposals(self.owner)['proposals'], [])
+        self.assertEqual(len(self.search()), 1)
+
     def test_legacy_text_client_coalesces_only_matching_pending_adds(self):
         def submit(_):
             return self.s.propose(self.work, self.draft('same note'))
