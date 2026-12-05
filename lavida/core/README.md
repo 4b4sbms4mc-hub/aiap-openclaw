@@ -1,5 +1,9 @@
 
 
+## Local Core 1.1.0-rc.5
+
+Equivalent local text proposals share a pending ID across whitespace differences. Approval rechecks active duplicates. Replaying a merged envelope returns the original decision after restart. Receipts apply to merges made with this version. This release includes DSH capture 0.3.7 and its managed profile installer.
+
 ## Local Core 1.1.0-rc.4
 
 This candidate pairs with Memory MCP 0.4.0rc3. Core rejects blank and NUL-containing memory text and excludes such historical records from recall. Repeated equivalent simple text additions from the local text client reuse the pending proposal within the same grant and scope. The retrieval baseline combines lexical search with English search copies. System and local embedding providers are opt-in.
