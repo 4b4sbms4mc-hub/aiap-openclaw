@@ -2,6 +2,7 @@
 import hashlib
 import secrets
 import sqlite3
+import unicodedata
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -24,12 +25,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_link ON links(source,target) WHERE state !
 CREATE TABLE IF NOT EXISTS memberships(id TEXT PRIMARY KEY, person TEXT, grp TEXT,
     role TEXT, state TEXT, ends INTEGER, inviter_edge TEXT, parent TEXT, link TEXT);
 CREATE INDEX IF NOT EXISTS member_lookup ON memberships(grp,person,state);
+CREATE TABLE IF NOT EXISTS titles(grp TEXT, person TEXT, title TEXT,
+    PRIMARY KEY(grp, person, title));
+CREATE TABLE IF NOT EXISTS direct_relations(
+    id TEXT PRIMARY KEY, grp TEXT NOT NULL, kind TEXT NOT NULL,
+    first TEXT NOT NULL, second TEXT NOT NULL, first_label TEXT NOT NULL, second_label TEXT NOT NULL,
+    proposer TEXT NOT NULL, confirmed INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS direct_pair ON direct_relations(
+    grp, kind, min(first,second), max(first,second));
 CREATE TABLE IF NOT EXISTS grants(grp TEXT, actor TEXT, privilege TEXT, token TEXT,
     expires TEXT, PRIMARY KEY(grp,actor,privilege));
 """
+# Each entry gives the inverse and whether the input subject occupies the first endpoint.
+RELATIONS = {"parent_of": ("child_of", True), "child_of": ("parent_of", False),
+             "manager_of": ("reports_to", True), "reports_to": ("manager_of", False),
+             "spouse_of": ("spouse_of", True)}
 ROLES = {"member", "reviewer", "admin"}
 OPERATIONS = {"create_group", "invite", "accept", "remove", "offer_link", "accept_link",
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
+              "set_titles", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
               "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
@@ -40,6 +54,14 @@ def ident():
 def require(ok, message="permission denied"):
     if not ok:
         raise ValueError(message)
+
+
+def label(value):
+    require(isinstance(value, str), "invalid label")
+    value = unicodedata.normalize("NFC", value.strip())
+    require(0 < len(value) <= 80 and not any(unicodedata.category(c).startswith("C") for c in value),
+            "invalid label")
+    return value
 
 
 class Graph:
@@ -115,8 +137,82 @@ class Request:
                 return row["id"]
         raise ValueError("permission denied")
 
+    def member_active(self, grp, person):
+        rows = self.db.execute("SELECT id FROM memberships WHERE grp=? AND person=? AND state='active'",
+                               (grp, person))
+        return any(self.live(row[0]) for row in rows)
+
+    def clear_profile(self, grp, person):
+        self.db.execute("DELETE FROM titles WHERE grp=? AND person=?", (grp, person))
+        self.db.execute("DELETE FROM direct_relations WHERE grp=? AND (first=? OR second=?)",
+                        (grp, person, person))
+
+    def set_titles(self, grp, person, titles):
+        self.access(grp, "admin")
+        require(self.member_active(grp, person))
+        require(isinstance(titles, list) and len(titles) <= 32, "invalid titles")
+        names = sorted({label(title) for title in titles})
+        self.db.execute("DELETE FROM titles WHERE grp=? AND person=?", (grp, person))
+        self.db.executemany("INSERT INTO titles VALUES(?,?,?)", [(grp, person, title) for title in names])
+        return names
+
+    def offer_relation(self, grp, other, kind, my_label="", other_label=""):
+        self.access(grp)
+        require(self.actor != other and self.member_active(grp, other))
+        require(isinstance(kind, str) and kind in RELATIONS, "unknown relationship")
+        first, second = self.actor, other
+        left = label(my_label) if my_label != "" else ""
+        right = label(other_label) if other_label != "" else ""
+        if not RELATIONS[kind][1] or (kind == "spouse_of" and first > second):
+            first, second, left, right = second, first, right, left
+            kind = RELATIONS[kind][0]
+        row = self.db.execute("""SELECT * FROM direct_relations WHERE grp=? AND kind=?
+            AND min(first,second)=? AND max(first,second)=?""", (grp, kind, *sorted((first, second)))).fetchone()
+        if row:
+            require((row["first"], row["first_label"], row["second_label"]) == (first, left, right),
+                    "withdraw the existing relation before changing it")
+            return row["id"]
+        key = ident()
+        self.db.execute("INSERT INTO direct_relations VALUES(?,?,?,?,?,?,?,?,0)",
+                        (key, grp, kind, first, second, left, right, self.actor))
+        return key
+
+    def confirm_relation(self, grp, relation):
+        self.access(grp)
+        row = self.one("""SELECT * FROM direct_relations WHERE grp=? AND id=?
+            AND ? IN (first,second) AND proposer<>?""", grp, relation, self.actor, self.actor)
+        require(self.member_active(grp, row["proposer"]))
+        self.db.execute("UPDATE direct_relations SET confirmed=1 WHERE id=?", (relation,))
+        return relation
+
+    def withdraw_relation(self, grp, relation):
+        self.access(grp)
+        self.db.execute("DELETE FROM direct_relations WHERE grp=? AND id=? AND ? IN (first,second)",
+                        (grp, relation, self.actor))
+
+    def member_profile(self, grp, person=None):
+        self.access(grp)
+        person = self.actor if person is None else person
+        require(self.member_active(grp, person))
+        relations = []
+        for row in self.db.execute("""SELECT * FROM direct_relations WHERE grp=? AND ? IN (first,second)
+                AND (confirmed=1 OR ? IN (first,second)) ORDER BY id""", (grp, person, self.actor)):
+            forward = row["first"] == person
+            other = row["second"] if forward else row["first"]
+            if self.member_active(grp, other):
+                relations.append({"id": row["id"], "other": other,
+                                  "kind": row["kind"] if forward else RELATIONS[row["kind"]][0],
+                                  "label": row["first_label"] if forward else row["second_label"],
+                                  "other_label": row["second_label"] if forward else row["first_label"],
+                                  "proposer": row["proposer"], "confirmed": bool(row["confirmed"])})
+        return {"group": grp, "person": person, "titles": self.titles(grp, person), "relations": relations}
+
+    def titles(self, grp, person):
+        return [r[0] for r in self.db.execute("SELECT title FROM titles WHERE grp=? AND person=? ORDER BY title",
+                                              (grp, person))]
+
     def memberships(self):
-        return [dict(row) for row in self.db.execute("""SELECT m.id,m.grp,m.role,g.kind,g.name
+        return [dict(row, titles=self.titles(row["grp"], self.actor)) for row in self.db.execute("""SELECT m.id,m.grp,m.role,g.kind,g.name
             FROM memberships m JOIN groups g ON g.id=m.grp WHERE m.person=?""", (self.actor,))
                 if self.live(row["id"])]
 
@@ -155,6 +251,9 @@ class Request:
         if m["role"] == "reviewer":
             inviter = self.one("SELECT person FROM memberships WHERE id=?", m["inviter_edge"])
             Request(self.graph, self.db, inviter["person"]).access(m["grp"], "reviewer")
+        if not self.member_active(m["grp"], self.actor):
+            # A membership gap ends old descriptive claims, including expired delegations.
+            self.clear_profile(m["grp"], self.actor)
         self.db.execute("UPDATE memberships SET state='active' WHERE id=?", (edge,))
         require(self.live(edge))  # transaction rolls back on expired or withdrawn invitations
         return edge
@@ -223,6 +322,7 @@ class Request:
             AND role IN ('founder','admin') AND ends IS NULL AND parent IS NULL""", (grp, person))
         require(any(self.live(r[0]) for r in remaining), "handover required")
         self.db.execute("UPDATE memberships SET state='revoked' WHERE grp=? AND person=?", (grp, person))
+        self.clear_profile(grp, person)
 
     def offer_link(self, source, target):
         issuer = self.access(source, "admin")

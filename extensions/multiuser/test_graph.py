@@ -241,3 +241,77 @@ class MultiuserTests(unittest.TestCase):
         self.join(self.chen, self.joint, self.alex, parent=self.b, link=self.other_link)
         self.call(self.bo, "archive_group", grp=self.family)
         self.search(self.joint)
+
+    def test_scoped_titles_and_separate_authority(self):
+        self.call(self.bo, "set_titles", grp=self.family, person=self.alex["person"], titles=["联系人"])
+        self.call(self.alex, "set_titles", grp=self.company, person=self.alex["person"],
+                  titles=["财务", "经理", " 财务 "])
+        view = {r["grp"]:r["titles"] for r in self.call(self.alex,"memberships")}
+        self.assertEqual(view[self.family], ["联系人"])
+        self.assertEqual(set(view[self.company]), {"财务","经理"})
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "member_profile", grp=self.company, person=self.alex["person"])
+        with self.assertRaises(ValueError):
+            self.call(self.alex,"set_titles",grp=self.family,person=self.alex["person"],titles=["管理员"])
+        self.call(self.bo,"set_titles",grp=self.family,person=self.alex["person"],titles=["管理员"])
+        with self.assertRaises(ValueError):
+            self.call(self.alex,"archive_group",grp=self.family)
+
+    def test_direct_parent_child_views_and_no_inferred_grandchild(self):
+        self.join(self.bo,self.family,self.chen)
+        def offer(a,b):
+            return self.call(a,"offer_relation",grp=self.family,other=b["person"],kind="parent_of",
+                             my_label="父亲",other_label="儿子")
+        one = offer(self.alex,self.bo)
+        self.assertFalse(self.call(self.chen,"member_profile",grp=self.family,person=self.bo["person"])["relations"])
+        with self.assertRaises(ValueError):
+            self.call(self.alex,"confirm_relation",grp=self.family,relation=one)
+        with self.assertRaises(ValueError):
+            self.call(self.chen,"confirm_relation",grp=self.family,relation=one)
+        self.call(self.bo,"confirm_relation",grp=self.family,relation=one)
+        two = offer(self.chen,self.alex)
+        self.call(self.alex,"confirm_relation",grp=self.family,relation=two)
+        edges = self.call(self.alex,"member_profile",grp=self.family)["relations"]
+        self.assertEqual({(e["other"],e["kind"],e["label"]) for e in edges},
+                         {(self.bo["person"],"parent_of","父亲"),(self.chen["person"],"child_of","儿子")})
+        self.assertEqual(len(self.call(self.bo,"member_profile",grp=self.family)["relations"]),1)
+        self.assertFalse(self.call(self.alex,"member_profile",grp=self.other)["relations"])
+
+    def test_symmetric_relation_revocation_and_reentry(self):
+        relation = self.call(self.alex,"offer_relation",grp=self.family,kind="spouse_of",other=self.bo["person"])
+        self.assertEqual(relation,self.call(self.bo,"offer_relation",grp=self.family,kind="spouse_of",
+                                            other=self.alex["person"]))
+        self.call(self.bo,"confirm_relation",grp=self.family,relation=relation)
+        self.call(self.bo,"withdraw_relation",grp=self.family,relation=relation)
+        self.assertFalse(self.call(self.alex,"member_profile",grp=self.family)["relations"])
+        relation = self.call(self.alex,"offer_relation",grp=self.family,kind="spouse_of",other=self.bo["person"])
+        self.call(self.bo,"remove",grp=self.family,person=self.alex["person"])
+        self.join(self.bo,self.family,self.alex)
+        with self.assertRaises(ValueError):
+            self.call(self.bo,"confirm_relation",grp=self.family,relation=relation)
+
+    def test_manager_relation_after_delegation_loss(self):
+        self.call(self.chen,"set_titles",grp=self.joint,person=self.alex["person"],titles=["协调人"])
+        key = self.call(self.alex,"offer_relation",grp=self.joint,kind="reports_to",other=self.chen["person"])
+        self.call(self.chen,"confirm_relation",grp=self.joint,relation=key)
+        self.assertEqual(self.call(self.chen,"member_profile",grp=self.joint)["relations"][0]["kind"],"manager_of")
+        self.call(self.bo,"withdraw_link",grp=self.family,link=self.link)
+        self.assertFalse(self.call(self.chen,"member_profile",grp=self.joint)["relations"])
+        self.join(self.chen,self.joint,self.alex)
+        profile = self.call(self.alex,"member_profile",grp=self.joint)
+        self.assertFalse(profile["titles"] or profile["relations"])
+
+    def test_profile_survives_loss_of_one_independent_membership(self):
+        self.join(self.chen, self.joint, self.alex, parent=self.b, link=self.other_link)
+        self.call(self.chen, "set_titles", grp=self.joint, person=self.alex["person"], titles=["联络人"])
+        relation = self.call(self.chen, "offer_relation", grp=self.joint,
+                             kind="manager_of", other=self.alex["person"])
+        self.call(self.alex, "confirm_relation", grp=self.joint, relation=relation)
+        self.call(self.bo, "withdraw_link", grp=self.family, link=self.link)
+        request = {"operation": "member_profile", "token": self.alex["token"], "params": {"grp": self.joint}}
+        out = subprocess.run([sys.executable, str(Path(__file__).with_name("local.py")),
+                              str(self.graph.root), "serve"], input=json.dumps(request)+"\n",
+                             text=True, capture_output=True, check=True)
+        profile = json.loads(out.stdout)["result"]
+        self.assertEqual(profile["titles"], ["联络人"])
+        self.assertEqual(profile["relations"][0]["kind"], "reports_to")
