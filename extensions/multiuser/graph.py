@@ -14,6 +14,10 @@ SPACE = "space:general"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, kind TEXT, ends INTEGER);
+CREATE TABLE IF NOT EXISTS archives(grp TEXT PRIMARY KEY, archived_by TEXT NOT NULL, archived_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS handovers(id TEXT PRIMARY KEY, giver TEXT NOT NULL, recipient TEXT NOT NULL,
+    role TEXT NOT NULL, state TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS current_handover ON handovers(giver) WHERE state='offered';
 CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY, source TEXT, target TEXT,
     offered_by TEXT, state TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_link ON links(source,target) WHERE state != 'revoked';
@@ -25,6 +29,7 @@ CREATE TABLE IF NOT EXISTS grants(grp TEXT, actor TEXT, privilege TEXT, token TE
 """
 ROLES = {"member", "reviewer", "admin"}
 OPERATIONS = {"create_group", "invite", "accept", "remove", "offer_link", "accept_link",
+              "offer_handover", "accept_handover", "cancel_handover", "archive_group",
               "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
@@ -92,7 +97,8 @@ class Request:
         # or partnership cannot resurrect a revoked dependency.
         while edge:
             m = self.db.execute("""SELECT m.*, g.ends AS group_end FROM memberships m
-                JOIN groups g ON g.id=m.grp WHERE m.id=? AND m.state='active'""", (edge,)).fetchone()
+                JOIN groups g ON g.id=m.grp WHERE m.id=? AND m.state='active'
+                AND NOT EXISTS (SELECT 1 FROM archives a WHERE a.grp=m.grp)""", (edge,)).fetchone()
             if not m or any(t is not None and t <= self.now for t in (m["ends"], m["group_end"])):
                 return False
             if m["link"] and not self.db.execute(
@@ -153,6 +159,59 @@ class Request:
         require(self.live(edge))  # transaction rolls back on expired or withdrawn invitations
         return edge
 
+    def offer_handover(self, grp, recipient):
+        # The recipient is an existing, permanent direct membership ID.
+        giver = self.access(grp, "admin")
+        target = self.one("SELECT * FROM memberships WHERE id=? AND grp=?", recipient, grp)
+        require(target["person"] != self.actor and self.live(recipient))
+        require(target["parent"] is None and target["ends"] is None)
+        sender = self.one("SELECT role, ends, parent FROM memberships WHERE id=?", giver)
+        require(sender["ends"] is None and sender["parent"] is None)
+        require(target["role"] == "member" or
+                sender["role"] == "founder" and target["role"] in ("admin", "reviewer"))
+        self.db.execute("UPDATE handovers SET state='cancelled' WHERE giver=? AND state='offered'", (giver,))
+        key = ident()
+        self.db.execute("INSERT INTO handovers VALUES(?,?,?,?,'offered')",
+                        (key, giver, recipient, sender["role"]))
+        return key
+
+    def cancel_handover(self, handover):
+        offer = self.one("SELECT * FROM handovers WHERE id=? AND state='offered'", handover)
+        self.one("SELECT id FROM memberships WHERE id=? AND person=?", offer["giver"], self.actor)
+        require(self.live(offer["giver"]))
+        self.db.execute("UPDATE handovers SET state='cancelled' WHERE id=?", (handover,))
+
+    def accept_handover(self, handover):
+        offer = self.one("SELECT * FROM handovers WHERE id=?", handover)
+        target = self.one("SELECT * FROM memberships WHERE id=? AND person=?", offer["recipient"], self.actor)
+        require(self.live(target["id"]))
+        if offer["state"] == "accepted":
+            return {"status": "accepted", "group": target["grp"]}
+        require(offer["state"] == "offered" and self.live(offer["giver"]))
+        self.one("SELECT id FROM memberships WHERE id=? AND role=?", offer["giver"], offer["role"])
+        require(target["role"] == "member" or
+                offer["role"] == "founder" and target["role"] in ("admin", "reviewer"))
+        self.db.execute("UPDATE memberships SET role=? WHERE id=?", (offer["role"], target["id"]))
+        self.db.execute("UPDATE memberships SET role='member' WHERE id=?", (offer["giver"],))
+        # Offers issued under the relinquished office cannot be accepted later.
+        self.db.execute("UPDATE memberships SET state='revoked' WHERE inviter_edge=? AND state='invited'",
+                        (offer["giver"],))
+        self.db.execute("UPDATE links SET state='revoked' WHERE offered_by=? AND state='offered'",
+                        (offer["giver"],))
+        self.db.execute("UPDATE handovers SET state='cancelled' WHERE giver=? AND state='offered'", (target["id"],))
+        self.db.execute("UPDATE handovers SET state='accepted' WHERE id=?", (handover,))
+        return {"status": "accepted", "group": target["grp"]}
+
+    def archive_group(self, grp):
+        previous = self.db.execute("SELECT archived_by FROM archives WHERE grp=?", (grp,)).fetchone()
+        if previous:
+            require(previous[0] == self.actor)
+        else:
+            self.access(grp, "admin")
+            self.db.execute("INSERT INTO archives VALUES(?,?,?)", (grp, self.actor, self.now))
+            self.db.execute("UPDATE links SET state='revoked' WHERE source=? OR target=?", (grp, grp))
+        return {"status": "archived", "group": grp}
+
     def remove(self, grp, person):
         if person != self.actor:
             self.access(grp, "admin")
@@ -167,7 +226,8 @@ class Request:
     def offer_link(self, source, target):
         issuer = self.access(source, "admin")
         require(source != target)
-        self.one("SELECT id FROM groups WHERE id=? AND kind='joint' AND (ends IS NULL OR ends>?)", target, self.now)
+        self.one("""SELECT id FROM groups WHERE id=? AND kind='joint' AND (ends IS NULL OR ends>?)
+            AND NOT EXISTS (SELECT 1 FROM archives WHERE grp=groups.id)""", target, self.now)
         key = ident()
         self.db.execute("INSERT INTO links VALUES(?,?,?,?,'offered')", (key, source, target, issuer))
         return key

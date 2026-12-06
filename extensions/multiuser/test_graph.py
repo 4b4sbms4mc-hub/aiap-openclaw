@@ -176,3 +176,68 @@ class MultiuserTests(unittest.TestCase):
             self.join(self.bo, target, self.alex, parent=self.b, link=link)
         self.join(self.chen, target, self.alex, parent=self.b, link=link)
         self.search(target)
+
+    def test_handover_preserves_membership_and_requires_recipient(self):
+        invitation = self.call(self.bo, "invite", grp=self.family, person=self.chen["person"])
+        offer = self.call(self.bo, "offer_handover", grp=self.family, recipient=self.a)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "accept_handover", handover=offer)
+        self.call(self.alex, "accept_handover", handover=offer)
+        self.assertEqual(self.call(self.alex, "accept_handover", handover=offer)["status"], "accepted")
+        self.call(self.alex, "pending", grp=self.family)
+        self.call(self.bo, "search", grp=self.family, query="")
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "pending", grp=self.family)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "accept", edge=invitation)
+        self.search(self.joint)
+
+    def test_cancel_replace_and_removed_recipient(self):
+        offer = self.call(self.bo, "offer_handover", grp=self.family, recipient=self.a)
+        replacement = self.call(self.bo, "offer_handover", grp=self.family, recipient=self.a)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "accept_handover", handover=offer)
+        self.call(self.bo, "cancel_handover", handover=replacement)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "accept_handover", handover=replacement)
+        last = self.call(self.bo, "offer_handover", grp=self.family, recipient=self.a)
+        self.call(self.bo, "remove", grp=self.family, person=self.alex["person"])
+        self.join(self.bo, self.family, self.alex)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "accept_handover", handover=last)
+
+    def test_archive_preserves_core_and_revokes_derived_access(self):
+        delta = self.call(self.alex, "propose", grp=self.family, text="共同日程")
+        self.call(self.bo, "decide", grp=self.family, delta=delta, approve=True)
+        database = self.graph.root / self.family / "core.sqlite3"
+        before = database.read_bytes()
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "archive_group", grp=self.family)
+        for _ in range(2):
+            self.assertEqual(self.call(self.bo, "archive_group", grp=self.family)["status"], "archived")
+        self.assertEqual(database.read_bytes(), before)
+        self.graph = Graph(self.graph.root, lambda: self.now)
+        for grp in (self.family, self.joint):
+            with self.assertRaises(ValueError):
+                self.search(grp)
+        self.search(self.other)
+        self.search(self.company)
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "propose", grp=self.family, text="新日程")
+
+    def test_archived_target_rejects_invites_and_handover(self):
+        target = self.join(self.chen, self.joint, self.bo)
+        handover = self.call(self.chen, "offer_handover", grp=self.joint, recipient=target)
+        waiting = self.call(self.chen, "invite", grp=self.joint, person=self.alex["person"])
+        self.call(self.chen, "archive_group", grp=self.joint)
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "accept_handover", handover=handover)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "accept", edge=waiting)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "offer_link", source=self.company, target=self.joint)
+
+    def test_archive_one_of_two_paths(self):
+        self.join(self.chen, self.joint, self.alex, parent=self.b, link=self.other_link)
+        self.call(self.bo, "archive_group", grp=self.family)
+        self.search(self.joint)
