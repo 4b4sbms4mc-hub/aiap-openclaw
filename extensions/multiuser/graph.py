@@ -209,6 +209,7 @@ class Request:
         else:
             self.access(grp, "admin")
             self.db.execute("INSERT INTO archives VALUES(?,?,?)", (grp, self.actor, self.now))
+            self.db.execute("UPDATE memberships SET state='revoked' WHERE grp=?", (grp,))
             self.db.execute("UPDATE links SET state='revoked' WHERE source=? OR target=?", (grp, grp))
         return {"status": "archived", "group": grp}
 
