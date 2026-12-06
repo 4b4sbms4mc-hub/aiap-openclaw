@@ -315,3 +315,28 @@ class MultiuserTests(unittest.TestCase):
         profile = json.loads(out.stdout)["result"]
         self.assertEqual(profile["titles"], ["联络人"])
         self.assertEqual(profile["relations"][0]["kind"], "reports_to")
+
+    def test_directory_paging_and_exact_title(self):
+        self.join(self.bo, self.family, self.chen)
+        self.join(self.bo, self.family, self.alex, role="reviewer")
+        self.call(self.bo, "set_titles", grp=self.family, person=self.alex["person"], titles=["联络人"])
+        cursor, people = "", []
+        while cursor is not None:
+            page = self.call(self.alex, "member_directory", grp=self.family, after=cursor, limit=1)
+            people.extend(item["person"] for item in page["items"])
+            cursor = page["next_after"]
+        self.assertEqual(people, sorted(p["person"] for p in (self.bo, self.alex, self.chen)))
+        match = self.call(self.bo, "member_directory", grp=self.family, title="联络人")
+        self.assertEqual(match["items"], [{"person": self.alex["person"], "titles": ["联络人"]}])
+        self.assertEqual(self.call(self.alex, "member_directory", grp=self.company, title="联络人")["items"], [])
+
+    def test_directory_revokes_reader_and_filters_inactive_candidates(self):
+        self.call(self.bo, "invite", grp=self.family, person=self.chen["person"])
+        self.assertEqual(len(self.call(self.bo, "member_directory", grp=self.family)["items"]), 2)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "member_directory", grp=self.family)
+        self.call(self.bo, "withdraw_link", grp=self.family, link=self.link)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "member_directory", grp=self.joint, after=self.alex["person"])
+        entries = self.call(self.chen, "member_directory", grp=self.joint)["items"]
+        self.assertEqual([item["person"] for item in entries], [self.chen["person"]])

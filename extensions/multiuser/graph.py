@@ -43,7 +43,7 @@ RELATIONS = {"parent_of": ("child_of", True), "child_of": ("parent_of", False),
 ROLES = {"member", "reviewer", "admin"}
 OPERATIONS = {"create_group", "invite", "accept", "remove", "offer_link", "accept_link",
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
-              "set_titles", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
+              "set_titles", "member_directory", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
               "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
@@ -141,6 +141,24 @@ class Request:
         rows = self.db.execute("SELECT id FROM memberships WHERE grp=? AND person=? AND state='active'",
                                (grp, person))
         return any(self.live(row[0]) for row in rows)
+
+    def member_directory(self, grp, title=None, after="", limit=20):
+        self.access(grp)
+        require(isinstance(after, str) and len(after) <= 32 and type(limit) is int and 1 <= limit <= 100)
+        if title is not None:
+            title = label(title)
+        candidates = self.db.execute("""SELECT DISTINCT m.person FROM memberships m
+            WHERE m.grp=? AND m.state='active' AND m.person>?
+            AND (? IS NULL OR EXISTS (SELECT 1 FROM titles t WHERE t.grp=m.grp
+                AND t.person=m.person AND t.title=?))
+            ORDER BY m.person""", (grp, after, title, title))
+        items = []
+        for (person,) in candidates:
+            if self.member_active(grp, person):
+                if len(items) == limit:
+                    return {"items": items, "next_after": items[-1]["person"]}
+                items.append({"person": person, "titles": self.titles(grp, person)})
+        return {"items": items, "next_after": None}
 
     def clear_profile(self, grp, person):
         self.db.execute("DELETE FROM titles WHERE grp=? AND person=?", (grp, person))
