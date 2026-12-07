@@ -75,7 +75,7 @@ OPERATIONS = {"create_group", "confirm_organization_type", "invite", "accept", "
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
               "set_titles", "member_directory", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
               "workspace_handoff_policy", "offer_workspace_handoff", "confirm_workspace_handoff", "accept_workspace_handoff",
-              "revoke_workspace_handoff", "workspace_handoffs", "read_workspace_handoff",
+              "revoke_workspace_handoff", "workspace_handoffs", "workspace_departure_preview", "read_workspace_handoff",
               "assign_workspace", "workspaces", "set_workspace_reviewer", "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
@@ -683,6 +683,34 @@ class Request:
                           "ends": row["ends"], "records": [
                               {"memory_id": k, "revision": v} for k, v in json.loads(row["refs"]).items()]})
         return {"items": items, "next_after": None}
+
+    def workspace_departure_preview(self, grp, person, after="", limit=20):
+        self.access(grp, None if person == self.actor else "admin")
+        require(self.member_active(grp, person))
+        require(isinstance(after, str) and len(after) <= 32 and type(limit) is int and 1 <= limit <= 100)
+        rows = self.db.execute("""SELECT h.*, s.person AS sender, r.person AS receiver, a.person AS confirmer
+            FROM workspace_handoffs h JOIN memberships s ON s.id=h.source JOIN memberships r ON r.id=h.recipient
+            LEFT JOIN memberships a ON a.id=h.authority
+            WHERE h.grp=? AND h.id>? AND h.state<>'revoked' AND h.ends>?
+              AND (s.person=? OR r.person=? OR (a.person=? AND h.state='confirmed')) ORDER BY h.id""",
+            (grp, after, self.now, person, person, person))
+        items = []
+        for row in rows:
+            status = self.handoff_status(row)
+            if status not in ("offered", "confirmed", "accepted", "confirmation-inactive"):
+                continue
+            if row["receiver"] == person:
+                effect = "recipient-access-ends" if status == "accepted" else "cannot-activate"
+            elif row["sender"] == person and self.live(row["source"]):
+                effect = "recipient-access-continues" if status == "accepted" else "cannot-activate"
+            elif row["confirmer"] == person and status == "confirmed":
+                effect = "new-admin-confirmation-required"
+            else:
+                continue
+            if len(items) == limit:
+                return {"items": items, "next_after": items[-1]["id"], "as_of": self.now}
+            items.append({"id": row["id"], "status": status, "effect": effect, "ends": row["ends"]})
+        return {"items": items, "next_after": None, "as_of": self.now}
 
     @staticmethod
     def check_handoff_memory(svc, memory, scope):

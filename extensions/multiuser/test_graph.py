@@ -142,6 +142,59 @@ class MultiuserTests(unittest.TestCase):
             entry = next(x for x in overview if x["id"] == handoff)
             self.assertEqual(entry["status"], "revoked" if n == 1 else "expired")
 
+    def test_departure_preview_matches_removal_and_does_not_disclose_contents(self):
+        params, _ = self.handoff_fixture()
+        ids = {}
+        for state in ("offered", "confirmed", "accepted"):
+            key = self.call(self.bo, "offer_workspace_handoff", **dict(params, request_id=state))
+            ids[state] = key
+            scope = dict(grp=self.company, handoff=key)
+            if state != "offered":
+                self.call(self.alex, "confirm_workspace_handoff", **scope)
+            if state == "accepted":
+                self.call(self.chen, "accept_workspace_handoff", **scope)
+        def preview(who, person, **page):
+            return self.call(who, "workspace_departure_preview", grp=self.company, person=person["person"], **page)
+        with self.assertRaises(ValueError):
+            preview(self.chen, self.bo)
+        page = preview(self.alex, self.bo, limit=2)
+        rest = preview(self.alex, self.bo, after=page["next_after"], limit=2)
+        self.assertIsNone(rest["next_after"])
+        impacts = {x["id"]: x["effect"] for x in page["items"] + rest["items"]}
+        self.assertEqual(impacts, {ids["offered"]: "cannot-activate", ids["confirmed"]: "cannot-activate",
+                                   ids["accepted"]: "recipient-access-continues"})
+        self.assertEqual(preview(self.alex, self.bo)["items"], preview(self.bo, self.bo)["items"])
+        self.assertNotIn(params["records"][0]["memory_id"], json.dumps(page))
+        self.assertEqual(preview(self.alex, self.alex)["items"][0]["effect"], "new-admin-confirmation-required")
+        self.assertIn("recipient-access-ends", [x["effect"] for x in preview(self.chen, self.chen)["items"]])
+        self.call(self.alex, "remove", grp=self.company, person=self.bo["person"])
+        rows = self.call(self.chen, "workspace_handoffs", grp=self.company)["items"]
+        self.assertEqual({x["id"]: x["status"] for x in rows},
+                         {ids["confirmed"]: "source-inactive", ids["offered"]: "source-inactive",
+                          ids["accepted"]: "accepted"})
+
+    def test_handoff_expiring_record_does_not_hide_another_selected_record(self):
+        params, memories = self.handoff_fixture()
+        svc = Service(self.graph.root / self.company, clock=lambda: self.now, enable_semantic=False)
+        with self.graph.transaction() as db:
+            space = db.execute("SELECT space FROM member_workspaces WHERE membership=?",
+                               (params["workspace"],)).fetchone()[0]
+        token = svc.issue_grant([space], "maintenance", "host", "owner")["token"]
+        changed = params["records"][0]
+        expiry = (self.now + timedelta(seconds=30)).isoformat()
+        svc.set_memory_validity(token, space, changed["memory_id"], changed["revision"], expires_at=expiry)
+        other = memories["仅原工作区可读"]
+        records = [dict(changed, revision=2), {"memory_id": other["memory_id"], "revision": other["revision"]}]
+        handoff = self.call(self.bo, "offer_workspace_handoff", **dict(params, records=records))
+        scope = dict(grp=self.company, handoff=handoff)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        self.call(self.chen, "accept_workspace_handoff", **scope)
+        self.now += timedelta(seconds=30)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "read_workspace_handoff", **scope, memory_id=changed["memory_id"])
+        self.assertEqual(self.call(self.chen, "read_workspace_handoff", **scope,
+                                   memory_id=other["memory_id"])["content"], other["content"])
+
     def test_handoff_pending_at_source_departure_cannot_activate(self):
         params, _ = self.handoff_fixture()
         handoff = self.call(self.bo, "offer_workspace_handoff", **params)
