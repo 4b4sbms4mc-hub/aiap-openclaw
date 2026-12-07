@@ -41,6 +41,17 @@ register 由本机操作员执行一次，返回新成员编号及其私密凭�
 
 旧客户端仍可单独传 kind。升级时 family 与 enterprise 映射为对应类型的独立组织，team 与 joint 映射为 other 并标记 needs_confirmation。有效的本组管理员可调用 confirm_organization_type(grp, organization_type) 确认一次，重复提交相同结果可安全重试。旧记录保留原 kind；新结构没有旧枚举可表示时，memberships 中的 kind 为 null。首次升级前先退出旧版宿主进程。
 
+## 企业成员工作区（开发分支）
+
+在单台可信宿主上，管理员可按需为企业的直接成员启用工作区。企业 Core 用独立的 project 空间保存该人在本企业的记录。按以下顺序通过本地 JSON Lines 入口使用：
+
+1. 管理员调用 `assign_workspace(grp, membership)`。membership 是已接受的直接成员关系编号。返回的 workspace 是本次任职的访问标识。
+2. 成员调用 `workspaces(grp)` 查看自己的工作区，向 `propose` 和 `search` 传入同一 grp 和 workspace。省略 workspace 仍访问群组共识空间。
+3. 成员用 `set_workspace_reviewer(grp, workspace, reviewer)` 指定本企业一名具备审批角色的其他直接成员。reviewer 填对方的成员关系编号。指定者可从自己的 workspaces 列表进入，用 pending、review、decide 处理该区提案。成员可传 reviewer=null 取消指定。审批人能看送审内容，工作区全文检索仅向本人开放。
+4. 成员离职、资格到期或企业归档后，下一次请求重新检查资格。重新入职时若确需读取本企业的原工作记录，管理员须用新的 membership 显式传 `restore_existing=true`。旧访问标识继续失效，成员须重新指定审批人。原任职期间待审的提案可由新指定的审批人驳回，采纳需要重新提交。
+
+工作区目录支持 after、limit 分页。底层空间和凭据由宿主解析和保管。每次调用只访问选定空间。此阶段提供本地提案、审批和检索，离职交接、OA 代写和跨设备恢复另行接入。
+
 ## 成员和联合组
 
 创建者初始拥有本组管理及审批权。普通成员可读和提案。admin 可以邀请、移除成员和管理协作。reviewer 可以审批其他成员的提案。授予 reviewer 需要同时具备本组管理和审批权。移除成员会撤销该成员在本组的全部授权和待接受邀请，且需要保留至少一名永久管理员。

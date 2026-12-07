@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
+from aiap_core.contracts import Fault
 from aiap_core.service import Service
 from aiap_core.client import proposal
 from graph import Graph
@@ -45,6 +46,111 @@ class MultiuserTests(unittest.TestCase):
 
     def search(self, group):
         return self.call(self.alex, "search", grp=group, query="")["items"]
+
+    def test_workspace_isolation_departure_and_explicit_rehire(self):
+        employee = self.bo
+        group_b = self.call(self.chen, "create_group", name="企业 B", kind="enterprise")
+        routes = []
+        for group, admin, content in ((self.company, self.alex, "甲工作区内容"),
+                                      (group_b, self.chen, "乙工作区内容")):
+            member = self.join(admin, group, employee)
+            reviewer = next(r["id"] for r in self.call(admin, "memberships") if r["grp"] == group)
+            route = {"grp": group, "workspace": member}
+            self.call(admin, "assign_workspace", grp=group, membership=member)
+            self.call(employee, "set_workspace_reviewer", **route, reviewer=reviewer)
+            delta = self.call(employee, "propose", **route, text=content)
+            self.assertEqual(self.call(admin, "pending", grp=group)["proposals"], [])
+            with self.assertRaises(Fault):
+                self.call(admin, "review", grp=group, delta=delta)
+            with self.assertRaises(Fault):
+                self.call(admin, "decide", grp=group, delta=delta, approve=True)
+            self.assertEqual(self.call(admin, "review", **route, delta=delta)["changes"][0]["proposed_text"], content)
+            self.call(admin, "decide", **route, delta=delta, approve=True)
+            self.assertEqual(self.call(employee, "search", grp=group, query="")["items"], [])
+            items = self.call(employee, "search", **route, query="")["items"]
+            self.assertEqual([r["content"] for r in items], [content])
+            routes.append(route)
+        a, b = routes
+        with self.assertRaises(ValueError):
+            self.call(employee, "search", grp=group_b, workspace=a["workspace"], query="")
+        pending = self.call(employee, "propose", **a, text="上次任职的提案")
+        another_host = Graph(self.graph.root, lambda: self.now)
+        another_host.call(self.alex["token"], "remove", grp=self.company, person=employee["person"])
+        with self.assertRaises(ValueError):
+            self.call(employee, "search", **a, query="")
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "decide", **a, delta=pending, approve=True)
+        self.assertEqual(len(self.call(employee, "search", **b, query="")["items"]), 1)
+        new_edge = self.join(self.alex, self.company, employee)
+        new_route = dict(a, workspace=new_edge)
+        with self.assertRaises(ValueError):
+            self.call(employee, "search", **new_route, query="")
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "assign_workspace", grp=self.company, membership=new_edge)
+        self.call(self.alex, "assign_workspace", grp=self.company, membership=new_edge, restore_existing=True)
+        self.assertEqual(len(self.call(employee, "search", **new_route, query="")["items"]), 1)
+        with self.assertRaises(ValueError):
+            self.call(employee, "search", **a, query="")
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "pending", **new_route)
+        founder = next(r["id"] for r in self.call(self.alex, "memberships") if r["grp"] == self.company)
+        self.call(employee, "set_workspace_reviewer", **new_route, reviewer=founder)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "decide", **new_route, delta=pending, approve=True)
+        self.call(self.alex, "decide", **new_route, delta=pending, approve=False)
+
+    def test_workspace_reviewer_is_named_and_separate(self):
+        member = self.join(self.alex, self.company, self.bo)
+        reviewer = self.join(self.alex, self.company, self.chen, role="reviewer")
+        route = {"grp": self.company, "workspace": member}
+        self.call(self.alex, "assign_workspace", grp=self.company, membership=member)
+        delta = self.call(self.bo, "propose", **route, text="待确认的工作记录")
+        for who in (self.bo, self.chen, self.alex):
+            with self.assertRaises(ValueError):
+                self.call(who, "pending", **route)
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "set_workspace_reviewer", **route, reviewer=reviewer)
+        self.call(self.bo, "set_workspace_reviewer", **route, reviewer=reviewer)
+        self.assertEqual(self.call(self.chen, "pending", **route)["proposals"][0]["delta_id"], delta)
+        second = self.join(self.alex, self.company, self.graph.register())
+        self.call(self.alex, "assign_workspace", grp=self.company, membership=second)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "review", grp=self.company, workspace=second, delta=delta)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "search", **route, query="")
+        self.call(self.bo, "set_workspace_reviewer", **route)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "review", **route, delta=delta)
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "assign_workspace", grp=self.family, membership=self.a)
+
+    def test_workspace_directory_expiry_and_scope_for_shared_reviewer(self):
+        employee = self.graph.register()
+        reviewer = self.join(self.alex, self.company, self.chen, role="reviewer")
+        end = int(self.now.timestamp()) + 60
+        routes = []
+        for person in (self.bo, employee):
+            edge = self.join(self.alex, self.company, person, ends=end if person == employee else None)
+            route = dict(grp=self.company, workspace=edge)
+            self.call(self.alex, "assign_workspace", grp=self.company, membership=edge)
+            self.call(person, "set_workspace_reviewer", **route, reviewer=reviewer)
+            delta = self.call(person, "propose", **route, text="自己的工作")
+            routes.append((edge, delta))
+        self.assertEqual(self.call(self.alex, "workspaces", grp=self.company)["items"], [])
+        first = self.call(self.chen, "workspaces", grp=self.company, limit=1)
+        second = self.call(self.chen, "workspaces", grp=self.company, after=first["next_after"], limit=1)
+        self.assertEqual({r["workspace"] for r in first["items"] + second["items"]}, {e for e, _ in routes})
+        self.assertIsNone(second["next_after"])
+        with self.assertRaises(Fault):
+            self.call(self.chen, "review", grp=self.company, workspace=routes[0][0], delta=routes[1][1])
+        self.now += timedelta(seconds=60)
+        remaining = self.call(self.chen, "workspaces", grp=self.company)["items"]
+        self.assertEqual([r["workspace"] for r in remaining], [routes[0][0]])
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "decide", grp=self.company, workspace=routes[1][0], delta=routes[1][1], approve=True)
+        self.call(self.alex, "archive_group", grp=self.company)
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "workspaces", grp=self.company)
 
     def test_group_profiles_migrate_once_and_preserve_authority(self):
         team = self.call(self.bo, "create_group", name="原有小组", kind="team")

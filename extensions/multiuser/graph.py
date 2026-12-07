@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS direct_relations(
     proposer TEXT NOT NULL, confirmed INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS direct_pair ON direct_relations(
     grp, kind, min(first,second), max(first,second));
+CREATE TABLE IF NOT EXISTS member_workspaces(
+    grp TEXT NOT NULL, person TEXT NOT NULL, space TEXT UNIQUE NOT NULL,
+    membership TEXT UNIQUE NOT NULL, reviewer TEXT, PRIMARY KEY(grp,person));
+CREATE TABLE IF NOT EXISTS workspace_grants(
+    space TEXT NOT NULL, membership TEXT NOT NULL, privilege TEXT NOT NULL,
+    token TEXT NOT NULL, expires TEXT NOT NULL, PRIMARY KEY(space,membership,privilege));
 CREATE TABLE IF NOT EXISTS grants(grp TEXT, actor TEXT, privilege TEXT, token TEXT,
     expires TEXT, PRIMARY KEY(grp,actor,privilege));
 """
@@ -61,7 +67,7 @@ STRUCTURES = ("independent", "department", "team", "project", "joint")
 OPERATIONS = {"create_group", "confirm_organization_type", "invite", "accept", "remove", "offer_link", "accept_link",
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
               "set_titles", "member_directory", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
-              "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
+              "assign_workspace", "workspaces", "set_workspace_reviewer", "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
 def ident():
@@ -472,42 +478,126 @@ class Request:
             for affected in (row["source"], row["target"]):
                 self.record(affected, "link-withdrawn", link=link, authority=authority)
 
-    def core(self, grp, role=None):
-        edge = self.access(grp, role)
-        svc = Service(self.graph.root / grp, clock=self.graph.clock, enable_semantic=False)
+    def direct_membership(self, grp, edge):
+        row = self.one("SELECT person,role FROM memberships WHERE grp=? AND id=? AND parent IS NULL", grp, edge)
+        require(self.live(edge))
+        return row
+
+    def assign_workspace(self, grp, membership, restore_existing=False):
+        authority = self.access(grp, "admin")
+        self.one("""SELECT 1 FROM group_profiles WHERE grp=? AND organization_type='enterprise'
+            AND needs_confirmation=0""", grp)
+        require(type(restore_existing) is bool)
+        person = self.direct_membership(grp, membership)["person"]
+        current = self.db.execute("SELECT * FROM member_workspaces WHERE grp=? AND person=?",
+                                  (grp, person)).fetchone()
+        if current is None:
+            space = "space:project:member-" + ident()
+            self.db.execute("INSERT INTO member_workspaces VALUES(?,?,?,?,NULL)",
+                            (grp, person, space, membership))
+            self.record(grp, "workspace-assigned", space=space, membership=membership, authority=authority)
+        elif current["membership"] != membership:
+            require(restore_existing and not self.live(current["membership"]), "existing workspace requires reauthorization")
+            self.db.execute("UPDATE member_workspaces SET membership=?,reviewer=NULL WHERE grp=? AND person=?",
+                            (membership, grp, person))
+            self.record(grp, "workspace-reauthorized", space=current["space"], membership=membership,
+                        previous=current["membership"], authority=authority)
+        return {"group": grp, "workspace": membership}
+
+    def workspaces(self, grp, after="", limit=20):
+        self.access(grp)
+        require(isinstance(after, str) and len(after) <= 32 and type(limit) is int and 1 <= limit <= 100)
+        rows = self.db.execute("""SELECT w.membership,w.person,w.reviewer,r.person AS reviewer_person,
+            r.role AS reviewer_role FROM member_workspaces w LEFT JOIN memberships r
+            ON r.id=w.reviewer AND r.grp=w.grp AND r.parent IS NULL
+            WHERE w.grp=? AND w.membership>? AND (w.person=? OR r.person=?)
+            ORDER BY w.membership""", (grp, after, self.actor, self.actor))
+        items = []
+        for row in rows:
+            if not self.live(row["membership"]):
+                continue
+            own = row["person"] == self.actor
+            if not own and (row["reviewer_role"] not in ("reviewer", "founder") or not self.live(row["reviewer"])):
+                continue
+            if len(items) == limit:
+                return {"items": items, "next_after": items[-1]["workspace"]}
+            items.append({"workspace": row["membership"], "person": row["person"],
+                          "access": "member" if own else "reviewer"})
+        return {"items": items, "next_after": None}
+
+    def set_workspace_reviewer(self, grp, workspace, reviewer=None):
+        owner = self.direct_membership(grp, workspace)
+        require(owner["person"] == self.actor)
+        row = self.one("SELECT reviewer,space FROM member_workspaces WHERE grp=? AND membership=?", grp, workspace)
+        if reviewer is not None:
+            other = self.direct_membership(grp, reviewer)
+            require(other["role"] in ("reviewer", "founder") and other["person"] != self.actor)
+        if row["reviewer"] != reviewer:
+            self.db.execute("UPDATE member_workspaces SET reviewer=? WHERE grp=? AND membership=?",
+                            (reviewer, grp, workspace))
+            self.record(grp, "workspace-reviewer-changed", space=row["space"], membership=workspace,
+                        previous=row["reviewer"], reviewer=reviewer)
+        return {"workspace": workspace, "reviewer": reviewer}
+
+    def core(self, grp, role=None, workspace=None):
         privilege = "owner" if role == "reviewer" else "adapter"
-        row = self.db.execute("SELECT token, expires FROM grants WHERE grp=? AND actor=? AND privilege=?",
-                              (grp, edge, privilege)).fetchone()
-        if row and datetime.fromisoformat(row["expires"].replace("Z", "+00:00")) > self.graph.clock():
-            return svc, row["token"]
-        grant = svc.issue_grant([SPACE], "group-memory", edge, privilege, 30)
-        self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?,?,?)",
-                        (grp, edge, privilege, grant["token"], grant["expires_at"]))
-        return svc, grant["token"]
+        if workspace is None:
+            edge = self.access(grp, role)
+            space, purpose = SPACE, "group-memory"
+            table, lookup = "grants", ("grp", "actor")
+            scope_key = grp
+        else:
+            owner = self.direct_membership(grp, workspace)
+            row = self.one("SELECT * FROM member_workspaces WHERE grp=? AND membership=?", grp, workspace)
+            if role == "reviewer":
+                edge = row["reviewer"]
+                reviewer = self.direct_membership(grp, edge)
+                require(reviewer["person"] == self.actor and reviewer["role"] in ("reviewer", "founder"))
+            else:
+                require(owner["person"] == self.actor)
+                edge = workspace
+            space, purpose = row["space"], "member-workspace"
+            table, lookup = "workspace_grants", ("space", "membership")
+            scope_key = space
 
-    def propose(self, grp, text):
-        svc, token = self.core(grp)
-        return svc.propose(token, proposal(svc.session(token), SPACE, text))["delta_id"]
+        svc = Service(self.graph.root / grp, clock=self.graph.clock, enable_semantic=False)
+        # Both cache layouts are fixed above. No identifier comes from a request.
+        grant = self.db.execute(f"SELECT token,expires FROM {table} WHERE {lookup[0]}=? AND {lookup[1]}=? AND privilege=?",
+                                (scope_key, edge, privilege)).fetchone()
+        if grant and datetime.fromisoformat(grant["expires"].replace("Z", "+00:00")) > self.graph.clock():
+            return svc, grant["token"], space, purpose
+        if workspace is not None:
+            # The mapping is committed by assign_workspace before the first Core operation.
+            svc.create_project_space(space.removeprefix("space:project:"))
+        grant = svc.issue_grant([space], purpose, edge, privilege, 30)
+        self.db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?,?)",
+                        (scope_key, edge, privilege, grant["token"], grant["expires_at"]))
+        return svc, grant["token"], space, purpose
 
-    def pending(self, grp, after=None, limit=20):
-        svc, token = self.core(grp, "reviewer")
-        return svc.pending_proposals(token, space=SPACE, after=after, limit=limit)
+    def propose(self, grp, text, workspace=None):
+        svc, token, space, _ = self.core(grp, workspace=workspace)
+        return svc.propose(token, proposal(svc.session(token), space, text))["delta_id"]
 
-    def review(self, grp, delta):
-        svc, token = self.core(grp, "reviewer")
+    def pending(self, grp, after=None, limit=20, workspace=None):
+        svc, token, space, _ = self.core(grp, "reviewer", workspace)
+        return svc.pending_proposals(token, space=space, after=after, limit=limit)
+
+    def review(self, grp, delta, workspace=None):
+        svc, token, _, _ = self.core(grp, "reviewer", workspace)
         return svc.review(token, delta, changes=True)
 
-    def decide(self, grp, delta, approve):
-        svc, token = self.core(grp, "reviewer")
+    def decide(self, grp, delta, approve, workspace=None):
+        require(type(approve) is bool)
+        svc, token, _, _ = self.core(grp, "reviewer", workspace)
         info = svc.review(token, delta)
         if info["candidate"]:
             author = info["candidate"]["delta"]["runtime_id"]
             require(self.one("SELECT person FROM memberships WHERE id=? AND grp=?", author, grp)[0] != self.actor)
             if approve:
-                require(self.live(author))
+                require(self.live(author) and (workspace is None or author == workspace))
         return svc.decide(token, delta, approve)
 
-    def search(self, grp, query):
-        svc, token = self.core(grp)
-        return {"group": grp, "items": svc.search(token, {"purpose": "group-memory",
-                "space_refs": [SPACE], "query": query})["items"]}
+    def search(self, grp, query, workspace=None):
+        svc, token, space, purpose = self.core(grp, workspace=workspace)
+        return {"group": grp, "items": svc.search(token, {"purpose": purpose,
+                "space_refs": [space], "query": query})["items"]}
