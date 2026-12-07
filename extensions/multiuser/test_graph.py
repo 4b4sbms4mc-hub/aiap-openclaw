@@ -338,11 +338,16 @@ class MultiuserTests(unittest.TestCase):
         self.assertFalse(self.call(self.chen, "pending", grp=self.joint)["proposals"])
 
     def test_one_live_stdio_session_across_external_revocation(self):
+        second_company = self.call(self.bo, "create_group", kind="enterprise", name="第二家企业")
+        visiting = self.join(self.bo, second_company, self.alex)
+        own = next(r["id"] for r in self.call(self.alex, "memberships") if r["grp"] == self.company)
+        self.call(self.bo, "assign_workspace", grp=second_company, membership=visiting)
+        self.call(self.alex, "assign_workspace", grp=self.company, membership=own)
         proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("local.py")),
                                  str(self.graph.root), "serve"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, text=True)
-        def send(group):
-            payload = dict(token=self.alex["token"], operation="search", params=dict(grp=group,query=""))
+        def send(group, **fields):
+            payload = dict(token=self.alex["token"], operation="search", params=dict(grp=group, query="", **fields))
             proc.stdin.write(json.dumps(payload)+"\n")
             proc.stdin.flush()
             return json.loads(proc.stdout.readline())["ok"]
@@ -352,6 +357,10 @@ class MultiuserTests(unittest.TestCase):
             self.assertFalse(send(self.joint))
             self.assertTrue(send(self.other))
             self.assertTrue(send(self.company))
+            self.assertTrue(send(second_company, workspace=visiting))
+            self.call(self.bo, "remove", grp=second_company, person=self.alex["person"])
+            self.assertFalse(send(second_company, workspace=visiting))
+            self.assertTrue(send(self.company, workspace=own))
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
