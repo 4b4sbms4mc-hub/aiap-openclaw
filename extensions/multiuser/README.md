@@ -156,3 +156,17 @@ register 由本机操作员执行一次，返回成员编号、primary 凭据编
 3. 宿主运行 `python runtime_socket.py <治理目录> <套接字绝对路径>`，并保持运行。
 4. 在客户端添加名为 aiap-weave 的 stdio MCP 服务。command 填 Python 解释器绝对路径，args 依次为 weave_mcp.py 的绝对路径、serve、--binding、binding.json 绝对路径、--key、私钥绝对路径、--socket、套接字绝对路径。
 5. 调用 `weave_shared_search(query="项目进度")`。访问范围由配对决定。撤销配对后，现有 MCP 连接的下一次检索也会被拒绝。
+
+### Codex 和 DSH 接入记录
+
+Codex 的配置示例如下。将示例中的绝对路径替换为本机配对时使用的路径。
+
+```toml
+[mcp_servers.aiap-weave]
+command = "/absolute/path/to/venv/bin/python"
+args = ["/absolute/path/to/weave_mcp.py", "serve", "--binding", "/absolute/path/to/binding.json", "--key", "/absolute/path/to/signing.key", "--socket", "/absolute/path/to/runtime.sock"]
+```
+
+DSH 的 stdio MCP 服务使用同一组 command 和 args。2026-12-07 使用临时合成组织验证了 Codex app-server 的工具调用，以及 DSH Desktop 随附 MCP 客户端的工具发现和检索。Codex 在原会话中再次调用时，宿主即时拒绝了已撤销的配对。随后在相同路径使用同一份配对重启宿主和客户端组件，两端均恢复检索。撤销配对再重启后，两端均拒绝检索。宿主收到 SIGTERM 后清理自己的套接字。宿主运行期间遭 SIGKILL 后，再次启动可沿用配对；撤销状态也会保留。桌面界面与开机自启尚未验证。
+
+套接字父目录须归当前用户所有，权限为 0700。宿主在旁边保留 .weave-lock 文件以协调重启。再次启动时，只有与宿主记录匹配且已拒绝连接的套接字才会被回收。若在首次登记套接字前中断、遇到旧版遗留路径或元数据不匹配，宿主会停止；可在确认旧进程已退出后，选择新的私有套接字路径并同步更新客户端配置。
