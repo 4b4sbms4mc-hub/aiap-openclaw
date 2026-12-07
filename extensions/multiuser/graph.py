@@ -1,6 +1,7 @@
 """Local multi-user service. Its private data directory belongs to the trusted host."""
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import unicodedata
@@ -12,10 +13,18 @@ from pathlib import Path
 from aiap_core.client import proposal
 from aiap_core.service import Service
 
+MEMBER_TOKEN_TTL = 15 * 60
 SPACE = "space:general"
 HANDOFF_POLICY = "weave-workspace-handoff-v1"
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS member_credentials(
+    id TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id), slot TEXT NOT NULL,
+    token_hash TEXT UNIQUE, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    revoked_at INTEGER, source TEXT NOT NULL, replaces TEXT,
+    CHECK(expires_at > issued_at), CHECK((revoked_at IS NULL) = (token_hash IS NOT NULL)));
+CREATE UNIQUE INDEX IF NOT EXISTS member_credential_slot ON member_credentials(person,slot) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS member_credential_listing ON member_credentials(person,issued_at,id);
 CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, kind TEXT, ends INTEGER);
 CREATE TABLE IF NOT EXISTS group_profiles(
     grp TEXT PRIMARY KEY REFERENCES groups(id),
@@ -110,6 +119,19 @@ class Graph:
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
         with self.transaction() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(people)")}
+            if "token_hash" in columns:
+                # One-time transition: move hashes, retain person IDs, and remove
+                # the permanent authentication path. Reopening cannot renew the grace period.
+                now = int(self.clock().timestamp())
+                db.execute("CREATE TEMP TABLE legacy_people AS SELECT id,token_hash FROM people")
+                db.execute("DROP TABLE people")
+                db.execute("CREATE TABLE people(id TEXT PRIMARY KEY)")
+                db.execute("INSERT INTO people(id) SELECT id FROM legacy_people")
+                db.execute("""INSERT INTO member_credentials(id,person,slot,token_hash,issued_at,expires_at,source)
+                    SELECT lower(hex(randomblob(16))),id,'primary',token_hash,?,?,'legacy' FROM legacy_people""",
+                    (now, now + MEMBER_TOKEN_TTL))
+                db.execute("DROP TABLE temp.legacy_people")
             missing = db.execute("""SELECT g.id, g.kind FROM groups g LEFT JOIN group_profiles p
                 ON p.grp=g.id WHERE p.grp IS NULL""")
             for grp, kind in missing.fetchall():
@@ -147,18 +169,79 @@ class Graph:
                 previous = expected
         return {"events": count, "head": previous}
 
+    def _issue_credential(self, db, person, slot, now, replaces=None):
+        require(isinstance(slot, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slot), "invalid slot")
+        require(db.execute("SELECT 1 FROM people WHERE id=?", (person,)).fetchone(), "unknown member")
+        credential_id, token = ident(), secrets.token_urlsafe(32)
+        expires = now + MEMBER_TOKEN_TTL
+        db.execute("""INSERT INTO member_credentials(id,person,slot,token_hash,issued_at,expires_at,source,replaces)
+            VALUES(?,?,?,?,?,?,'host',?)""", (credential_id, person, slot, hashlib.sha256(token.encode()).hexdigest(),
+                                             now, expires, replaces))
+        return {"person": person, "slot": slot, "credential_id": credential_id, "token": token,
+                "issued_at": now, "expires_at": expires}
+
     def register(self):
         """Trusted local provisioning. Only the caller receives the bearer secret."""
-        person, token = ident(), secrets.token_urlsafe(32)
+        person = ident()
         with self.transaction() as db:
-            db.execute("INSERT INTO people VALUES(?,?)", (person, hashlib.sha256(token.encode()).hexdigest()))
-        return {"person": person, "token": token}
+            db.execute("INSERT INTO people(id) VALUES(?)", (person,))
+            return self._issue_credential(db, person, "primary", int(self.clock().timestamp()))
+
+    def issue_credential(self, person, slot):
+        with self.transaction() as db:
+            return self._issue_credential(db, person, slot, int(self.clock().timestamp()))
+
+    def rotate_credential(self, person, credential_id):
+        with self.transaction() as db:
+            old = db.execute("SELECT slot FROM member_credentials WHERE person=? AND id=? AND revoked_at IS NULL",
+                             (person, credential_id)).fetchone()
+            require(old, "unknown or revoked credential")
+            now = int(self.clock().timestamp())
+            db.execute("UPDATE member_credentials SET revoked_at=?,token_hash=NULL WHERE id=?", (now, credential_id))
+            return self._issue_credential(db, person, old["slot"], now, replaces=credential_id)
+
+    def revoke_credentials(self, person, *, credential_id=None, all_credentials=False):
+        require(type(all_credentials) is bool and (credential_id is not None) != all_credentials, "select one or all")
+        with self.transaction() as db:
+            require(db.execute("SELECT 1 FROM people WHERE id=?", (person,)).fetchone(), "unknown member")
+            if credential_id is not None:
+                require(db.execute("SELECT 1 FROM member_credentials WHERE person=? AND id=?",
+                                   (person, credential_id)).fetchone(), "unknown credential")
+            n = db.execute("""UPDATE member_credentials SET revoked_at=?,token_hash=NULL
+                WHERE person=? AND revoked_at IS NULL AND (? OR id=?)""",
+                (int(self.clock().timestamp()), person, all_credentials, credential_id)).rowcount
+            return {"person": person, "revoked_count": n}
+
+    def list_credentials(self, person, *, after=None, limit=50):
+        require(type(limit) is int and 1 <= limit <= 100, "invalid page size")
+        now = int(self.clock().timestamp())
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            require(db.execute("SELECT 1 FROM people WHERE id=?", (person,)).fetchone(), "unknown member")
+            page_sql = ""
+            args = [now, now, person]
+            if after is not None:
+                cursor = db.execute("SELECT issued_at,id FROM member_credentials WHERE person=? AND id=?",
+                                    (person, after)).fetchone()
+                require(cursor, "unknown cursor")
+                page_sql = " AND (issued_at,id) < (?,?)"
+                args.extend(cursor)
+            rows = db.execute("""SELECT id AS credential_id,slot,issued_at,expires_at,revoked_at,source,replaces,
+                CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN ? < issued_at THEN 'not-yet-valid'
+                WHEN ? >= expires_at THEN 'expired' ELSE 'active' END AS status
+                FROM member_credentials WHERE person=?""" + page_sql + " ORDER BY issued_at DESC,id DESC LIMIT ?",
+                (*args, limit + 1)).fetchall()
+            items = [dict(row) for row in rows[:limit]]
+            return {"person": person, "credentials": items,
+                    "next_after": items[-1]["credential_id"] if len(rows) > limit else None}
 
     def call(self, token, operation, **params):
         require(operation in OPERATIONS and isinstance(token, str))
         with self.transaction() as db:
-            actor = db.execute("SELECT id FROM people WHERE token_hash=?",
-                               (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+            now = int(self.clock().timestamp())
+            actor = db.execute("""SELECT p.id FROM member_credentials c JOIN people p ON p.id=c.person
+                WHERE c.token_hash=? AND c.revoked_at IS NULL AND c.issued_at<=? AND c.expires_at>?""",
+                (hashlib.sha256(token.encode()).hexdigest(), now, now)).fetchone()
             require(actor)
             session = Request(self, db, actor["id"])
             return getattr(session, operation)(**params)

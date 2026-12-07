@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -5,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from aiap_core.contracts import Fault
@@ -46,6 +48,159 @@ class MultiuserTests(unittest.TestCase):
 
     def search(self, group):
         return self.call(self.alex, "search", grp=group, query="")["items"]
+
+    def test_member_credentials_rotate_and_revoke_without_changing_membership(self):
+        member = self.alex["person"]
+        original = self.call(self.alex, "memberships")
+        laptop = self.graph.issue_credential(member, "laptop")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.graph.issue_credential(member, "laptop")
+        with self.assertRaises(ValueError):
+            self.graph.rotate_credential(self.bo["person"], laptop["credential_id"])
+        for op in ("issue_credential", "rotate_credential", "revoke_credentials", "list_credentials"):
+            with self.assertRaises(ValueError):
+                self.graph.call(laptop["token"], op)
+        rotated = self.graph.rotate_credential(member, self.alex["credential_id"])
+        self.assertNotEqual(rotated["credential_id"], self.alex["credential_id"])
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "memberships")
+        self.assertEqual(self.call(rotated, "memberships"), original)
+        self.assertEqual(self.call(laptop, "memberships"), original)
+        self.graph.revoke_credentials(member, credential_id=laptop["credential_id"])
+        self.assertEqual(self.graph.revoke_credentials(member, credential_id=laptop["credential_id"])["revoked_count"], 0)
+        with self.assertRaises(ValueError):
+            self.call(laptop, "memberships")
+        with self.assertRaises(ValueError):
+            self.graph.rotate_credential(member, self.alex["credential_id"])
+        listed = self.graph.list_credentials(member)["credentials"]
+        self.assertEqual({r["credential_id"] for r in listed if r["status"] == "active"}, {rotated["credential_id"]})
+        self.assertTrue(all("token" not in r and "token_hash" not in r for r in listed))
+        self.assertEqual(next(r for r in listed if r["credential_id"] == rotated["credential_id"])["replaces"],
+                         self.alex["credential_id"])
+        self.graph.issue_credential(member, "laptop")
+        self.assertEqual(self.graph.revoke_credentials(member, all_credentials=True)["revoked_count"], 2)
+        self.assertTrue(self.call(self.bo, "memberships"))
+        self.assertEqual(self.call(self.graph.issue_credential(member, "primary"), "memberships"), original)
+
+    def test_legacy_member_cutoff_survives_restart(self):
+        directory = self.root / "old-host"
+        directory.mkdir()
+        legacy_token = "synthetic-legacy-token"
+        with sqlite3.connect(directory / "memberships.sqlite") as db:
+            db.execute("CREATE TABLE people(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL)")
+            db.execute("INSERT INTO people VALUES(?,?)", ("legacy-person", hashlib.sha256(legacy_token.encode()).hexdigest()))
+        graph = Graph(directory, lambda: self.now)
+        grp = graph.call(legacy_token, "create_group", name="原成员的企业", kind="enterprise")
+        first = graph.list_credentials("legacy-person")["credentials"][0]
+        self.assertEqual((first["source"], first["expires_at"] - first["issued_at"]), ("legacy", 900))
+        with graph.transaction() as db:
+            self.assertEqual([r["name"] for r in db.execute("PRAGMA table_info(people)")], ["id"])
+            self.assertFalse(list(db.execute("PRAGMA foreign_key_check")))
+        self.now += timedelta(seconds=899)
+        graph = Graph(directory, lambda: self.now)
+        self.assertEqual(graph.call(legacy_token, "memberships")[0]["grp"], grp)
+        self.now += timedelta(seconds=1)
+        with self.assertRaises(ValueError):
+            graph.call(legacy_token, "memberships")
+        old = graph.list_credentials("legacy-person")["credentials"]
+        self.assertEqual(len(old), 1)
+        self.assertEqual((old[0]["status"], old[0]["expires_at"]), ("expired", first["expires_at"]))
+        fresh = graph.rotate_credential("legacy-person", first["credential_id"])
+        self.assertEqual(graph.call(fresh["token"], "memberships")[0]["grp"], grp)
+        with self.assertRaises(ValueError):
+            graph.call(legacy_token, "memberships")
+
+    def test_parallel_rotation_and_failed_issuance(self):
+        member, predecessor = self.alex["person"], self.alex["credential_id"]
+        with self.graph.transaction() as db:
+            db.execute("""CREATE TRIGGER refuse_issue BEFORE INSERT ON member_credentials
+                BEGIN SELECT RAISE(ABORT,'storage unavailable'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.graph.rotate_credential(member, predecessor)
+        self.assertTrue(self.call(self.alex, "memberships"))
+        with self.graph.transaction() as db:
+            db.execute("DROP TRIGGER refuse_issue")
+        def rotate():
+            try:
+                return self.graph.rotate_credential(member, predecessor)
+            except ValueError:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            attempts = [workers.submit(rotate) for _ in range(2)]
+        succeeded = [a.result() for a in attempts if a.result() is not None]
+        self.assertEqual(len(succeeded), 1)
+        self.assertTrue(self.call(succeeded[0], "memberships"))
+
+    def test_credential_operator_cli_and_open_stdio_process(self):
+        cli = [sys.executable, str(Path(__file__).with_name("local.py")), str(self.graph.root)]
+        member = self.alex["person"]
+        def operator(*args):
+            return json.loads(subprocess.run(cli + list(args), capture_output=True, text=True, check=True).stdout)
+        with subprocess.Popen(cli + ["serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as host:
+            try:
+                def send(bearer):
+                    host.stdin.write(json.dumps(dict(token=bearer, operation="memberships")) + "\n")
+                    host.stdin.flush()
+                    return json.loads(host.stdout.readline())["ok"]
+                self.assertTrue(send(self.alex["token"]))
+                rotated = operator("rotate-credential", "--person", member, "--credential", self.alex["credential_id"])
+                self.assertFalse(send(self.alex["token"]))
+                self.assertTrue(send(rotated["token"]))
+                other = operator("issue-credential", "--person", member, "--slot", "desktop")
+                operator("revoke-credential", "--person", member, "--credential", rotated["credential_id"])
+                self.assertFalse(send(rotated["token"]))
+                self.assertTrue(send(other["token"]))
+                operator("revoke-credential", "--person", member, "--all")
+                self.assertFalse(send(other["token"]))
+                self.assertTrue(send(self.bo["token"]))
+            finally:
+                host.stdin.close()
+        rows = operator("list-credentials", "--person", member)["credentials"]
+        self.assertTrue(all(r["status"] == "revoked" for r in rows))
+
+    def test_failed_legacy_migration_keeps_original_identity_and_retries_once(self):
+        directory = self.root / "legacy-retry"
+        directory.mkdir()
+        with sqlite3.connect(directory / "memberships.sqlite") as db:
+            db.execute("CREATE TABLE people(id TEXT PRIMARY KEY,token_hash TEXT UNIQUE NOT NULL)")
+            db.execute("INSERT INTO people VALUES('old',?)", (hashlib.sha256(b"synthetic").hexdigest(),))
+            db.execute("CREATE TABLE groups(id TEXT PRIMARY KEY, name TEXT, kind TEXT, ends INTEGER)")
+            db.execute("INSERT INTO groups VALUES('grp','legacy','unclassified',NULL)")
+        with self.assertRaises(ValueError):
+            Graph(directory, lambda: self.now)
+        with sqlite3.connect(directory / "memberships.sqlite") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM member_credentials").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT token_hash FROM people").fetchone()[0], hashlib.sha256(b"synthetic").hexdigest())
+            db.execute("UPDATE groups SET kind='team'")
+        graph = Graph(directory, lambda: self.now)
+        self.assertEqual(len(graph.list_credentials("old")["credentials"]), 1)
+        self.assertEqual(graph.call("synthetic", "memberships"), [])
+
+    def test_credential_rotation_preserves_accepted_handoff(self):
+        params, _ = self.handoff_fixture()
+        handoff = self.call(self.bo, "offer_workspace_handoff", **params)
+        scope = dict(grp=self.company, handoff=handoff)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        self.call(self.chen, "accept_workspace_handoff", **scope)
+        self.call(self.alex, "remove", grp=self.company, person=self.bo["person"])
+        rotated = self.graph.rotate_credential(self.chen["person"], self.chen["credential_id"])
+        read = dict(**scope, memory_id=params["records"][0]["memory_id"])
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "read_workspace_handoff", **read)
+        self.assertEqual(self.call(rotated, "read_workspace_handoff", **read)["content"], "交接指定的正式工作")
+
+    def test_credential_inventory_pages_at_same_timestamp(self):
+        person = self.chen["person"]
+        ids = {self.chen["credential_id"]}
+        for slot in ("laptop", "office"):
+            ids.add(self.graph.issue_credential(person, slot)["credential_id"])
+        page = self.graph.list_credentials(person, limit=2)
+        remainder = self.graph.list_credentials(person, limit=2, after=page["next_after"])
+        listed = [r["credential_id"] for r in page["credentials"] + remainder["credentials"]]
+        self.assertEqual(listed, sorted(ids, reverse=True))
+        self.assertIsNone(remainder["next_after"])
+        with self.assertRaises(ValueError):
+            self.graph.list_credentials(person, after=self.alex["credential_id"])
 
     def handoff_fixture(self):
         source = self.join(self.alex, self.company, self.bo)
@@ -489,6 +644,7 @@ class MultiuserTests(unittest.TestCase):
         self.call(self.bo, "remove", grp=self.family, person=self.alex["person"])
         self.search(self.joint)
         self.now += timedelta(hours=1)
+        self.alex = self.graph.rotate_credential(self.alex["person"], self.alex["credential_id"])
         with self.assertRaises(ValueError):
             self.search(self.joint)
         self.search(self.company)

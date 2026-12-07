@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+from pathlib import Path
 
 from aiap_core.contracts import Fault
 from graph import Graph
@@ -11,11 +12,25 @@ from graph import Graph
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory")
-    parser.add_argument("mode", choices=["register", "serve", "verify-audit"])
-    parser.add_argument("--group", help="group ID for verify-audit")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for name in ("register", "serve"):
+        modes.add_parser(name)
+    modes.add_parser("verify-audit").add_argument("--group", required=True)
+    for name in ("list-credentials", "issue-credential", "rotate-credential", "revoke-credential"):
+        command = modes.add_parser(name)
+        command.add_argument("--person", required=True)
+        if name == "list-credentials":
+            command.add_argument("--after")
+            command.add_argument("--limit", type=int, default=50)
+        elif name == "issue-credential":
+            command.add_argument("--slot", required=True)
+        elif name == "rotate-credential":
+            command.add_argument("--credential", required=True)
+        elif name == "revoke-credential":
+            target = command.add_mutually_exclusive_group(required=True)
+            target.add_argument("--credential")
+            target.add_argument("--all", action="store_true")
     args = parser.parse_args()
-    if (args.mode == "verify-audit") != bool(args.group):
-        parser.error("--group is required only for verify-audit")
     os.umask(0o077)
     if args.mode == "verify-audit":
         try:
@@ -24,9 +39,24 @@ def main():
             parser.exit(1, f"audit verification failed: {error}\n")
         print(json.dumps(summary))
         return
+    if args.mode not in ("register", "serve") and not (Path(args.directory) / "memberships.sqlite").is_file():
+        parser.exit(1, "member store not found\n")
     graph = Graph(args.directory)
-    if args.mode == "register":
-        print(json.dumps(graph.register()))
+    if args.mode != "serve":
+        try:
+            if args.mode == "register":
+                result = graph.register()
+            elif args.mode == "issue-credential":
+                result = graph.issue_credential(args.person, args.slot)
+            elif args.mode == "rotate-credential":
+                result = graph.rotate_credential(args.person, args.credential)
+            elif args.mode == "revoke-credential":
+                result = graph.revoke_credentials(args.person, credential_id=args.credential, all_credentials=args.all)
+            else:
+                result = graph.list_credentials(args.person, after=args.after, limit=args.limit)
+        except (ValueError, sqlite3.IntegrityError) as error:
+            parser.exit(1, f"member credential operation failed: {error}\n")
+        print(json.dumps(result))
         return
     for line in sys.stdin:
         try:

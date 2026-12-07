@@ -20,7 +20,7 @@
     python local.py /path/to/private/new-group-store register
     python local.py /path/to/private/new-group-store serve
 
-register 由本机操作员执行一次，返回新成员编号及其私密凭据。serve 每行接收一个 JSON 对象并返回一行 JSON。将凭据通过标准输入传入。成员接口只接受操作白名单。不向成员提供数据库文件或本机账户访问权。
+register 由本机操作员执行一次，返回成员编号、primary 凭据编号、到期时间和仅在签发时返回的 token。serve 每行接收一个 JSON 对象并返回一行 JSON。将凭据通过标准输入传入。成员接口只接受操作白名单。不向成员提供数据库文件或本机账户访问权。
 
     {"token":"<成员凭据>","operation":"create_group","params":{"name":"家庭 A","kind":"family"}}
     {"token":"<管理员凭据>","operation":"invite","params":{"grp":"<家庭编号>","person":"<受邀成员编号>"}}
@@ -30,6 +30,22 @@ register 由本机操作员执行一次，返回新成员编号及其私密凭�
     {"token":"<审批人凭据>","operation":"review","params":{"grp":"<家庭编号>","delta":"<提案编号>"}}
     {"token":"<审批人凭据>","operation":"decide","params":{"grp":"<家庭编号>","delta":"<提案编号>","approve":true}}
     {"token":"<成员凭据>","operation":"search","params":{"grp":"<家庭编号>","query":"例会"}}
+
+## 成员登录凭据（开发分支）
+
+本地宿主签发的成员 token 有效期为 **15 分钟**，每次 JSON Lines 请求都在治理事务开始时重新验证。成员编号长期保留；同一个人可同时持有多个具名凭据，例如 primary 和 desktop。slot 用作操作员区分客户端的标签，持有 token 即可使用对应成员身份。此阶段由可信宿主人工签发，独立 runtime 公钥绑定和自动换取短期会话仍待开发。
+
+| 宿主操作 | 命令（在本目录运行） |
+|---|---|
+| 查当前凭据及历史，返回编号、标签、期限、状态和替换关系 | `python local.py <目录> list-credentials --person <成员编号>` |
+| 为同一成员添加另一个客户端 | `python local.py <目录> issue-credential --person <成员编号> --slot desktop` |
+| 替换该客户端当前或已过期的凭据 | `python local.py <目录> rotate-credential --person <成员编号> --credential <旧凭据编号>` |
+| 吊销一份凭据，其他客户端继续使用 | `python local.py <目录> revoke-credential --person <成员编号> --credential <凭据编号>` |
+| 吊销该成员此刻已有的全部登录凭据 | `python local.py <目录> revoke-credential --person <成员编号> --all` |
+
+列表默认每页 50 条，`--limit` 可取 1–100，将返回的 next_after 传给 `--after` 获取下一页。每个 slot 同时只保留一份未吊销凭据。轮换会在一个事务中吊销旧编号并签发新编号。若轮换后未收到输出，可查列表找到该 slot 最新未吊销的编号，再对该编号轮换；重试旧编号不会撤销后继凭据。签发或轮换返回的新 token 仅交给预定客户端，serve 接收标准输入中的 token，管理命令接受公开编号。令牌到期后通过宿主轮换，继续使用原成员、工作区和交接记录。
+
+**从旧库升级**：先停止旧版 serve 和 register 进程。新版首次成功打开治理库时把旧 token 摘要迁入 primary，旧 token 从迁移时起再有效 15 分钟。list-credentials 中 source 为 legacy 的条目显示具体截止时间。重启不会延长期限；到期后可按原凭据编号轮换。如需提前结束过渡，可立即轮换或吊销。此升级改变治理库结构，旧版二进制不能继续使用升级后的库。
 
 ## 组织类型和结构
 
