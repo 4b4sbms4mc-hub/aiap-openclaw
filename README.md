@@ -14,6 +14,8 @@ AIAP is a runtime-neutral protocol for user-controlled AI state. This repository
 
 Current prerelease: [Core 1.1.0rc5, Memory MCP 0.4.0rc3 and DSH capture 0.3.7](https://github.com/4b4sbms4mc-hub/aiap-openclaw/releases/tag/aiap-core-v1.1.0-rc.5).
 
+**Organization edition · Weave 0.1** — A local, single-host extension for multi-group membership, shared memory and governance auditing. [Usage and license](extensions/multiuser/README.md).
+
 ## Edition licensing · 版本许可
 
 | Edition | Software license |

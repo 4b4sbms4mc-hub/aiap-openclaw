@@ -1,4 +1,4 @@
-# AIAP 多人节点扩展 · 本地第一版
+# AIAP Weave 0.1 · 组织版
 
 本目录代码和测试属于官方多人扩展，适用随附的 PolyForm-Noncommercial-1.0.0 或与作者另行签订的商业许可。依赖的 AIAP Core 使用其自身许可证。
 
