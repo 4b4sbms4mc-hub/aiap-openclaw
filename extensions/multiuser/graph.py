@@ -13,6 +13,7 @@ from aiap_core.client import proposal
 from aiap_core.service import Service
 
 SPACE = "space:general"
+HANDOFF_POLICY = "weave-workspace-handoff-v1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, kind TEXT, ends INTEGER);
@@ -45,6 +46,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS direct_pair ON direct_relations(
 CREATE TABLE IF NOT EXISTS member_workspaces(
     grp TEXT NOT NULL, person TEXT NOT NULL, space TEXT UNIQUE NOT NULL,
     membership TEXT UNIQUE NOT NULL, reviewer TEXT, PRIMARY KEY(grp,person));
+CREATE TABLE IF NOT EXISTS workspace_handoffs(
+    id TEXT PRIMARY KEY, grp TEXT NOT NULL, space TEXT NOT NULL, source TEXT NOT NULL,
+    recipient TEXT NOT NULL, request_id TEXT NOT NULL, refs TEXT NOT NULL, binding TEXT NOT NULL, policy_version TEXT NOT NULL, ends INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('offered','confirmed','accepted','revoked')), authority TEXT,
+    UNIQUE(grp,source,request_id));
+CREATE INDEX IF NOT EXISTS workspace_handoff_listing ON workspace_handoffs(grp,id);
 CREATE TABLE IF NOT EXISTS workspace_grants(
     space TEXT NOT NULL, membership TEXT NOT NULL, privilege TEXT NOT NULL,
     token TEXT NOT NULL, expires TEXT NOT NULL, PRIMARY KEY(space,membership,privilege));
@@ -67,6 +74,8 @@ STRUCTURES = ("independent", "department", "team", "project", "joint")
 OPERATIONS = {"create_group", "confirm_organization_type", "invite", "accept", "remove", "offer_link", "accept_link",
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
               "set_titles", "member_directory", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
+              "workspace_handoff_policy", "offer_workspace_handoff", "confirm_workspace_handoff", "accept_workspace_handoff",
+              "revoke_workspace_handoff", "workspace_handoffs", "read_workspace_handoff",
               "assign_workspace", "workspaces", "set_workspace_reviewer", "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
 
 
@@ -538,6 +547,185 @@ class Request:
             self.record(grp, "workspace-reviewer-changed", space=row["space"], membership=workspace,
                         previous=row["reviewer"], reviewer=reviewer)
         return {"workspace": workspace, "reviewer": reviewer}
+
+    def workspace_handoff_policy(self, grp):
+        self.one("""SELECT 1 FROM group_profiles WHERE grp=? AND organization_type='enterprise'
+            AND needs_confirmation=0""", grp)
+        rows = self.db.execute("""SELECT id,state,inviter_edge,ends FROM memberships WHERE person=? AND grp=?
+            AND parent IS NULL AND state IN ('active','invited')""", (self.actor, grp))
+        for row in rows:
+            if self.live(row["id"]) or (row["state"] == "invited" and self.live(row["inviter_edge"])
+                                       and (row["ends"] is None or self.now < row["ends"])):
+                return {"version": HANDOFF_POLICY, "mode": "member-selected",
+                        "source": "current-approved-M1-M2", "max_records": 100,
+                        "recipient": "named-direct-membership", "access": "read-exact-revision",
+                        "requires": ["source-selection", "independent-admin-confirmation", "recipient-acceptance"],
+                        "expiry_required": True, "accepted_survives_source_departure": True,
+                        "survives_recipient_departure": False}
+        raise ValueError("permission denied")
+
+    def offer_workspace_handoff(self, grp, workspace, recipient, records, ends, request_id, policy_version):
+        require(policy_version == HANDOFF_POLICY, "unknown handoff policy")
+        require(isinstance(request_id, str) and 1 <= len(request_id) <= 100 and request_id.strip() == request_id)
+        require(isinstance(records, list) and 1 <= len(records) <= 100)
+        refs = {}
+        for item in records:
+            require(isinstance(item, dict) and set(item) == {"memory_id", "revision"})
+            key, rev = item["memory_id"], item["revision"]
+            require(isinstance(key, str) and 0 < len(key) <= 200 and key not in refs)
+            require(type(rev) is int and rev > 0)
+            refs[key] = rev
+        encoded = json.dumps(refs, sort_keys=True, separators=(",", ":"))
+        require(type(ends) is int and 0 < ends < 2**63)
+        require(isinstance(workspace, str))
+        svc, token, space, _ = self.core(grp, workspace=workspace)
+        old = self.db.execute("SELECT * FROM workspace_handoffs WHERE grp=? AND source=? AND request_id=?",
+                              (grp, workspace, request_id)).fetchone()
+        if old:
+            require((old["recipient"], old["refs"], old["ends"]) == (recipient, encoded, ends), "request conflict")
+            return old["id"]
+        self.deadline(ends)
+        require(self.direct_membership(grp, recipient)["person"] != self.actor)
+        session = svc.session(token)
+        scope = session["scopes"][0]
+        for key, rev in refs.items():
+            memory = svc.memory_for_update(token, space, key, rev)
+            self.check_handoff_memory(svc, memory, scope)
+        self.now = int(self.graph.clock().timestamp())
+        self.deadline(ends)
+        self.direct_membership(grp, workspace)
+        self.direct_membership(grp, recipient)
+        binding = json.dumps({"avatar": session["avatar_id"], "scope": scope}, sort_keys=True)
+        handoff = ident()
+        self.db.execute("""INSERT INTO workspace_handoffs(id,grp,space,source,recipient,request_id,refs,binding,policy_version,ends,state)
+            VALUES(?,?,?,?,?,?,?,?,?,?,'offered')""",
+            (handoff, grp, space, workspace, recipient, request_id, encoded, binding, policy_version, ends))
+        self.record(grp, "workspace-handoff-offered", handoff=handoff, source=workspace, recipient=recipient,
+                    manifest_sha256=hashlib.sha256(encoded.encode()).hexdigest(), policy_version=policy_version, ends=ends)
+        return handoff
+
+    def handoff_status(self, row):
+        if row["state"] == "revoked":
+            return "revoked"
+        if row["policy_version"] != HANDOFF_POLICY:
+            return "policy-unavailable"
+        if self.now >= row["ends"]:
+            return "expired"
+        if not self.live(row["recipient"]):
+            return "recipient-inactive"
+        if row["state"] != "accepted" and not self.live(row["source"]):
+            return "source-inactive"
+        if row["state"] == "confirmed":
+            authority = self.one("SELECT role FROM memberships WHERE id=? AND grp=?", row["authority"], row["grp"])
+            if authority["role"] not in ("founder", "admin") or not self.live(row["authority"]):
+                return "confirmation-inactive"
+        return row["state"]
+
+    def confirm_workspace_handoff(self, grp, handoff):
+        authority = self.access(grp, "admin")
+        row = self.one("SELECT * FROM workspace_handoffs WHERE id=? AND grp=?", handoff, grp)
+        require(self.direct_membership(grp, row["source"])["person"] != self.actor)
+        status = self.handoff_status(row)
+        require(status in ("offered", "confirmed", "confirmation-inactive"))
+        if status != "confirmed":
+            self.handoff_records(row)
+            self.now = int(self.graph.clock().timestamp())
+            require(self.live(authority) and self.handoff_status(row) in ("offered", "confirmation-inactive"))
+            self.db.execute("UPDATE workspace_handoffs SET state='confirmed',authority=? WHERE id=?", (authority, handoff))
+            self.record(grp, "workspace-handoff-confirmed", handoff=handoff, authority=authority)
+        return handoff
+
+    def accept_workspace_handoff(self, grp, handoff):
+        row = self.one("SELECT * FROM workspace_handoffs WHERE id=? AND grp=?", handoff, grp)
+        require(self.direct_membership(grp, row["recipient"])["person"] == self.actor)
+        require(self.handoff_status(row) in ("confirmed", "accepted"))
+        if row["state"] == "confirmed":
+            self.handoff_records(row)
+            self.now = int(self.graph.clock().timestamp())
+            require(self.handoff_status(row) == "confirmed")
+            self.db.execute("UPDATE workspace_handoffs SET state='accepted' WHERE id=?", (handoff,))
+            self.record(grp, "workspace-handoff-accepted", handoff=handoff, recipient=row["recipient"])
+        return handoff
+
+    def revoke_workspace_handoff(self, grp, handoff):
+        row = self.one("SELECT * FROM workspace_handoffs WHERE id=? AND grp=?", handoff, grp)
+        for edge in (row["source"], row["recipient"]):
+            membership = self.one("SELECT person FROM memberships WHERE id=? AND grp=?", edge, grp)
+            if membership["person"] == self.actor and self.live(edge):
+                authority = edge
+                break
+        else:
+            authority = self.access(grp, "admin")
+        if row["state"] != "revoked":
+            self.db.execute("UPDATE workspace_handoffs SET state='revoked' WHERE id=?", (handoff,))
+            self.record(grp, "workspace-handoff-revoked", handoff=handoff, authority=authority)
+        return handoff
+
+    def workspace_handoffs(self, grp, after="", limit=20):
+        self.access(grp)
+        require(isinstance(after, str) and len(after) <= 32 and type(limit) is int and 1 <= limit <= 100)
+        admins = self.db.execute("""SELECT id FROM memberships WHERE grp=? AND person=?
+            AND role IN ('admin','founder') AND state='active'""", (grp, self.actor))
+        admin = any(self.live(r[0]) for r in admins)
+        rows = self.db.execute("""SELECT h.*,s.person AS sender,r.person AS receiver FROM workspace_handoffs h
+            JOIN memberships s ON s.id=h.source JOIN memberships r ON r.id=h.recipient
+            WHERE h.grp=? AND h.id>? AND (? OR s.person=? OR r.person=?) ORDER BY h.id""",
+            (grp, after, admin, self.actor, self.actor))
+        items = []
+        for row in rows:
+            if not (admin or row["sender"] == self.actor and self.live(row["source"])
+                    or row["receiver"] == self.actor and self.live(row["recipient"])):
+                continue
+            if len(items) == limit:
+                return {"items": items, "next_after": items[-1]["id"]}
+            items.append({"id": row["id"], "workspace": row["source"], "recipient": row["recipient"],
+                          "policy_version": row["policy_version"], "state": row["state"], "status": self.handoff_status(row),
+                          "ends": row["ends"], "records": [
+                              {"memory_id": k, "revision": v} for k, v in json.loads(row["refs"]).items()]})
+        return {"items": items, "next_after": None}
+
+    @staticmethod
+    def check_handoff_memory(svc, memory, scope):
+        require(memory["scope"] == scope and memory["level"] in ("M1", "M2")
+                and svc.current_memory(memory), "record unavailable")
+
+    def read_workspace_handoff(self, grp, handoff, memory_id):
+        row = self.one("SELECT * FROM workspace_handoffs WHERE grp=? AND id=? AND state='accepted'", grp, handoff)
+        require(self.direct_membership(grp, row["recipient"])["person"] == self.actor and self.handoff_status(row) == "accepted")
+        require(isinstance(memory_id, str))
+        result = self.handoff_records(row, memory_id)
+        self.now = int(self.graph.clock().timestamp())
+        require(self.handoff_status(row) == "accepted")
+        return result
+
+    def handoff_records(self, row, selected=None):
+        refs = json.loads(row["refs"])
+        if selected is not None:
+            require(selected in refs)
+            refs = {selected: refs[selected]}
+        svc = Service(self.graph.root / row["grp"], clock=self.graph.clock, enable_semantic=False)
+        binding = json.loads(row["binding"])
+        scope = binding["scope"]
+        # The handoff itself is the record-level grant. Never mint a
+        # workspace-wide Core bearer. Verify scope and contents in one read-only
+        # snapshot; confirming a manifest returns no contents to its approver.
+        with svc.tx(read_only=True) as c:
+            avatar = svc.meta(c, "avatar")
+            require(avatar == binding["avatar"] and svc.meta(c, "owner") == scope["owner_ref"])
+            for key, revision in refs.items():
+                record = c.execute("""SELECT m.body FROM memories m
+                    JOIN spaces s ON s.avatar=m.avatar AND s.id=m.space
+                    WHERE m.avatar=? AND m.space=? AND m.id=? AND m.revision=?
+                    AND s.policy=? AND s.revision=? AND NOT EXISTS (
+                        SELECT 1 FROM tombstones t WHERE t.avatar=m.avatar AND t.id=m.id)""",
+                    (avatar, row["space"], key, revision,
+                     scope["policy_ref"]["id"], scope["policy_ref"]["version"])).fetchone()
+                require(record, "record unavailable")
+                memory = json.loads(record["body"])
+                require(memory["memory_id"] == key and memory["revision"] == revision)
+                self.check_handoff_memory(svc, memory, scope)
+                if selected is not None:
+                    return {"memory_id": key, "revision": revision, "content": memory["content"]}
 
     def core(self, grp, role=None, workspace=None):
         privilege = "owner" if role == "reviewer" else "adapter"

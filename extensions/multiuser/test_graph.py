@@ -47,6 +47,160 @@ class MultiuserTests(unittest.TestCase):
     def search(self, group):
         return self.call(self.alex, "search", grp=group, query="")["items"]
 
+    def handoff_fixture(self):
+        source = self.join(self.alex, self.company, self.bo)
+        recipient = self.join(self.alex, self.company, self.chen)
+        route = {"grp": self.company, "workspace": source}
+        self.call(self.alex, "assign_workspace", grp=self.company, membership=source)
+        founder = next(r["id"] for r in self.call(self.alex, "memberships") if r["grp"] == self.company)
+        self.call(self.bo, "set_workspace_reviewer", **route, reviewer=founder)
+        for text in ("交接指定的正式工作", "仅原工作区可读"):
+            delta = self.call(self.bo, "propose", **route, text=text)
+            self.call(self.alex, "decide", **route, delta=delta, approve=True)
+        items = self.call(self.bo, "search", **route, query="")["items"]
+        memories = {item["content"]: item for item in items}
+        selected = memories["交接指定的正式工作"]
+        params = dict(**route, recipient=recipient,
+                      records=[{"memory_id": selected["memory_id"], "revision": selected["revision"]}],
+                      ends=int(self.now.timestamp()) + 600, request_id="transition-17",
+                      policy_version=self.call(self.bo, "workspace_handoff_policy", grp=self.company)["version"])
+        return params, memories
+
+    def test_policy_visible_before_joining_and_after_invite_withdrawal(self):
+        incoming = self.graph.register()
+        with self.assertRaises(ValueError):
+            self.call(incoming, "workspace_handoff_policy", grp=self.company)
+        self.call(self.alex, "invite", grp=self.company, person=incoming["person"])
+        policy = self.call(incoming, "workspace_handoff_policy", grp=self.company)
+        self.assertTrue(policy["accepted_survives_source_departure"])
+        self.assertFalse(policy["survives_recipient_departure"])
+        self.call(self.alex, "remove", grp=self.company, person=incoming["person"])
+        with self.assertRaises(ValueError):
+            self.call(incoming, "workspace_handoff_policy", grp=self.company)
+
+    def test_handoff_lifecycle_is_read_only_and_bound_to_recipient_tenure(self):
+        params, memories = self.handoff_fixture()
+        handoff = self.call(self.bo, "offer_workspace_handoff", **params)
+        self.assertEqual(self.call(self.bo, "offer_workspace_handoff", **params), handoff)
+        with self.assertRaises(ValueError):
+            self.call(self.bo, "offer_workspace_handoff", **dict(params, ends=params["ends"] + 1))
+        scope = dict(grp=self.company, handoff=handoff)
+        key = params["records"][0]["memory_id"]
+        def read(who, memory=key):
+            return self.call(who, "read_workspace_handoff", **scope, memory_id=memory)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "accept_workspace_handoff", **scope)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        with self.assertRaises(ValueError):
+            read(self.chen)
+        self.call(self.chen, "accept_workspace_handoff", **scope)
+        self.assertEqual(read(self.chen), dict(params["records"][0], content="交接指定的正式工作"))
+        with self.assertRaises(ValueError):
+            read(self.alex)
+        with self.assertRaises(ValueError):
+            read(self.chen, memories["仅原工作区可读"]["memory_id"])
+        self.assertEqual(self.call(self.chen, "search", grp=self.company, query="")["items"], [])
+        self.call(self.alex, "remove", grp=self.company, person=self.bo["person"])
+        self.graph = Graph(self.graph.root, lambda: self.now)
+        self.assertEqual(read(self.chen)["content"], "交接指定的正式工作")
+        self.call(self.alex, "remove", grp=self.company, person=self.chen["person"])
+        self.join(self.alex, self.company, self.chen)
+        with self.assertRaises(ValueError):
+            read(self.chen)
+        self.assertEqual(self.call(self.chen, "workspace_handoffs", grp=self.company)["items"], [])
+
+    def test_handoff_revoke_expire_and_reject_other_workspace_and_pending(self):
+        params, _ = self.handoff_fixture()
+        key = params["records"][0]["memory_id"]
+        route = dict(grp=self.company, workspace=params["workspace"])
+        delta = self.call(self.bo, "propose", **route, text="尚在待审")
+        pending_key = self.call(self.alex, "review", **route, delta=delta)["changes"][0]["memory_id"]
+        for change in (dict(workspace=None), dict(recipient=self.a), dict(policy_version="unknown"),
+                       dict(records=[{"memory_id": key, "revision": 2}]),
+                       dict(records=[{"memory_id": pending_key, "revision": 1}])):
+            with self.assertRaises((ValueError, Fault)):
+                self.call(self.bo, "offer_workspace_handoff", **dict(params, **change))
+        outsider = self.graph.register()
+        self.join(self.alex, self.company, outsider)
+        for n in (1, 2):
+            args = dict(params, request_id=str(n))
+            handoff = self.call(self.bo, "offer_workspace_handoff", **args)
+            scope = dict(grp=self.company, handoff=handoff)
+            self.assertEqual(self.call(outsider, "workspace_handoffs", grp=self.company)["items"], [])
+            with self.assertRaises(ValueError):
+                self.call(outsider, "confirm_workspace_handoff", **scope)
+            self.call(self.alex, "confirm_workspace_handoff", **scope)
+            self.call(self.chen, "accept_workspace_handoff", **scope)
+            if n == 1:
+                self.call(self.bo, "revoke_workspace_handoff", **scope)
+                self.assertEqual(self.call(self.bo, "offer_workspace_handoff", **args), handoff)
+            else:
+                self.now += timedelta(seconds=600)
+            with self.assertRaises(ValueError):
+                self.call(self.chen, "read_workspace_handoff", **scope, memory_id=key)
+            overview = self.call(self.chen, "workspace_handoffs", grp=self.company)["items"]
+            entry = next(x for x in overview if x["id"] == handoff)
+            self.assertEqual(entry["status"], "revoked" if n == 1 else "expired")
+
+    def test_handoff_pending_at_source_departure_cannot_activate(self):
+        params, _ = self.handoff_fixture()
+        handoff = self.call(self.bo, "offer_workspace_handoff", **params)
+        scope = dict(grp=self.company, handoff=handoff)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        self.call(self.alex, "remove", grp=self.company, person=self.bo["person"])
+        self.join(self.alex, self.company, self.bo)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "accept_workspace_handoff", **scope)
+        entry = self.call(self.chen, "workspace_handoffs", grp=self.company)["items"][0]
+        self.assertEqual((entry["state"], entry["status"]), ("confirmed", "source-inactive"))
+
+    def test_handoff_stdio_reads_without_mutating_core_or_copying_text(self):
+        params, _ = self.handoff_fixture()
+        handoff = self.call(self.bo, "offer_workspace_handoff", **params)
+        scope = dict(grp=self.company, handoff=handoff)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        self.call(self.chen, "accept_workspace_handoff", **scope)
+        core_file = self.graph.root / self.company / "core.sqlite3"
+        before = core_file.read_bytes()
+        request = dict(token=self.chen["token"], operation="read_workspace_handoff",
+                       params=dict(**scope, memory_id=params["records"][0]["memory_id"]))
+        with subprocess.Popen([sys.executable, str(Path(__file__).with_name("local.py")),
+                               str(self.graph.root), "serve"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as host:
+            try:
+                def send():
+                    host.stdin.write(json.dumps(request) + "\n")
+                    host.stdin.flush()
+                    return json.loads(host.stdout.readline())
+                self.assertEqual(send()["result"]["content"], "交接指定的正式工作")
+                self.call(self.alex, "revoke_workspace_handoff", **scope)
+                self.assertFalse(send()["ok"])
+            finally:
+                host.stdin.close()
+        self.assertEqual(core_file.read_bytes(), before)
+        with self.graph.transaction() as db:
+            rows = list(db.execute("SELECT refs,binding FROM workspace_handoffs"))
+            events = list(db.execute("SELECT payload FROM governance_events WHERE grp=?", (self.company,)))
+        self.assertNotIn("交接指定的正式工作", repr([tuple(r) for r in rows + events]))
+
+    def test_handoff_stops_serving_a_revised_record(self):
+        params, _ = self.handoff_fixture()
+        key = params["records"][0]["memory_id"]
+        handoff = self.call(self.bo, "offer_workspace_handoff", **params)
+        scope = dict(grp=self.company, handoff=handoff)
+        self.call(self.alex, "confirm_workspace_handoff", **scope)
+        self.call(self.chen, "accept_workspace_handoff", **scope)
+        svc = Service(self.graph.root / self.company, clock=lambda: self.now, enable_semantic=False)
+        with self.graph.transaction() as db:
+            space = db.execute("SELECT space FROM member_workspaces WHERE membership=?",
+                               (params["workspace"],)).fetchone()[0]
+        owner = svc.issue_grant([space], "workspace-maintenance", "local-operator", "owner")["token"]
+        old = svc.memory_for_update(owner, space, key, 1)
+        changed = proposal(svc.session(owner), space, "改版的工作", memory_id=key, old=old)
+        svc.decide(owner, svc.propose(owner, changed)["delta_id"], True)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "read_workspace_handoff", **scope, memory_id=key)
+
     def test_workspace_isolation_departure_and_explicit_rehire(self):
         employee = self.bo
         group_b = self.call(self.chen, "create_group", name="企业 B", kind="enterprise")

@@ -50,7 +50,24 @@ register 由本机操作员执行一次，返回新成员编号及其私密凭�
 3. 成员用 `set_workspace_reviewer(grp, workspace, reviewer)` 指定本企业一名具备审批角色的其他直接成员。reviewer 填对方的成员关系编号。指定者可从自己的 workspaces 列表进入，用 pending、review、decide 处理该区提案。成员可传 reviewer=null 取消指定。审批人能看送审内容，工作区全文检索仅向本人开放。
 4. 成员离职、资格到期或企业归档后，下一次请求重新检查资格。重新入职时若确需读取本企业的原工作记录，管理员须用新的 membership 显式传 `restore_existing=true`。旧访问标识继续失效，成员须重新指定审批人。原任职期间待审的提案可由新指定的审批人驳回，采纳需要重新提交。
 
-工作区目录支持 after、limit 分页。底层空间和凭据由宿主解析和保管。每次调用只访问选定空间。此阶段提供本地提案、审批和检索，离职交接、OA 代写和跨设备恢复另行接入。
+工作区目录支持 after、limit 分页。底层空间和凭据由宿主解析和保管。每次调用只访问选定空间。本地入口支持提案、审批、检索及下列显式交接。OA 代写和跨设备恢复另行接入。
+
+### 离职前移交选定的工作记录
+
+成员在职时可把本企业工作区中选定的正式记录交给指定接任者限时读取。下表中的操作均支持本地 JSON Lines 入口。grp 是企业编号，workspace 和 recipient 分别是原成员及接任者在本企业的直接成员关系编号。
+
+| 执行人 | 操作 | 结果 |
+|---|---|---|
+| 受邀人或在职成员 | `workspace_handoff_policy(grp)` | 查看本版交接范围、参与方、时限要求和离职后的效果。受邀人可在接受成员邀请前查看。 |
+| 原成员 | `offer_workspace_handoff(grp, workspace, recipient, records, ends, request_id, policy_version)` | records 是 1–100 项 memory_id 与 revision。两者来自本人工作区 search 的结果。ends 使用 UTC Unix 秒，policy_version 取自上一步。同一请求号重试返回同一交接编号，修改条目、接任者或期限需发起新清单。 |
+| 本企业另一位管理员 | `confirm_workspace_handoff(grp, handoff)` | 核对清单范围后确认。可通过 workspace_handoffs 查看编号和版本；确认操作只返回交接编号。 |
+| 指定接任者 | `accept_workspace_handoff(grp, handoff)` | 原成员仍在职、确认人仍持有管理权且全部选定版本仍有效时生效。 |
+| 接任者 | `read_workspace_handoff(grp, handoff, memory_id)` | 读取清单中的单条现行版本，只返回编号、修订号和正文。 |
+| 仍持本次任职资格的原成员、接任者或有效管理员 | `revoke_workspace_handoff(grp, handoff)` | 撤销整份清单。下次读取立即失效。 |
+
+例如，清单可只包含 `[{"memory_id":"mem:…","revision":3}]`。第 3 版被修订、过期、归档、删除或工作区策略变化时，该条停止提供；须重新选择并确认才能交接新版。清单把已生效的权利绑定到接任者本次任职。原成员离职后仍可按清单读取，接任者离职、清单到期或群组归档则停止访问。无事先确认且接受的清单时，管理员无法通过本流程在员工离职后补办。
+
+使用 `workspace_handoffs(grp, after="", limit=20)` 分页查看与本人或本组管理职责相关的清单。state 是最后一次显式操作后的状态，status 还反映到期及成员资格变化。单条记录能否读取以读取时的源版本和策略为准。清单保存在组织治理库，本接口不会把正文复制到接任者的个人记忆。
 
 ## 成员和联合组
 
