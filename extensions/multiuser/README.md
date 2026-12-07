@@ -146,3 +146,13 @@ register 由本机操作员执行一次，返回成员编号、primary 凭据编
 ### 未来目标：多跳关系推导
 
 后续考虑在有权查看的已确认直接关系上推导祖辈、孙辈等间接关系，并展示依据路径。在实现前须明确跨组共享条件、称谓信息不足时的表达，以及直接关系更正或撤销后的重新计算规则。当前 member_profile 仅返回与查询对象直接相连的记录。
+
+## Weave 只读 MCP 入口（本地开发版）
+
+适用于 macOS/Linux 上支持 stdio MCP 的客户端。使用与本仓库 aiap-core MCP 项目相同版本的 Python MCP SDK。宿主使用已初始化的 Weave 治理目录；客户端配置仅需解释器、适配器、公钥配对描述、签名私钥及 Unix 套接字路径。套接字放在由宿主控制的私有目录；同一操作系统账号下的进程仍共享该账号的文件访问能力。
+
+1. 客户端运行 `python weave_mcp.py keygen --key <新私钥路径>`，将输出的公钥交给宿主。命令以 0600 新建私钥文件。
+2. 宿主执行上文的 pair-runtime，将输出的公开 JSON 保存到客户端的 binding.json。
+3. 宿主运行 `python runtime_socket.py <治理目录> <套接字绝对路径>`，并保持运行。
+4. 在客户端添加名为 aiap-weave 的 stdio MCP 服务。command 填 Python 解释器绝对路径，args 依次为 weave_mcp.py 的绝对路径、serve、--binding、binding.json 绝对路径、--key、私钥绝对路径、--socket、套接字绝对路径。
+5. 调用 `weave_shared_search(query="项目进度")`。访问范围由配对决定。撤销配对后，现有 MCP 连接的下一次检索也会被拒绝。
