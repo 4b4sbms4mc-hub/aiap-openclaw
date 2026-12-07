@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,105 @@ class MultiuserTests(unittest.TestCase):
 
     def search(self, group):
         return self.call(self.alex, "search", grp=group, query="")["items"]
+
+    def test_group_profiles_migrate_once_and_preserve_authority(self):
+        team = self.call(self.bo, "create_group", name="原有小组", kind="team")
+        def snapshot(db):
+            return {t: list(map(tuple, db.execute(f"SELECT * FROM {t} ORDER BY id")))
+                    for t in ("groups", "memberships", "links")}
+
+        with self.graph.transaction() as db:
+            before = snapshot(db)
+            db.execute("DROP TABLE group_profiles")  # Exact pre-upgrade groups layout.
+        self.graph = Graph(self.graph.root, lambda: self.now)
+        with self.graph.transaction() as db:
+            self.assertEqual(snapshot(db), before)
+            profiles = dict((r[0], tuple(r[1:])) for r in db.execute("SELECT * FROM group_profiles"))
+        self.assertEqual(profiles[self.company], ("enterprise", "independent", 0))
+        self.assertEqual(profiles[self.family], ("family", "independent", 0))
+        self.assertEqual(profiles[self.joint], ("other", "joint", 1))
+        self.assertEqual(profiles[team], ("other", "team", 1))
+        with self.assertRaises(ValueError):
+            self.call(self.alex, "confirm_organization_type", grp=self.joint, organization_type="enterprise")
+        for _ in range(2):
+            self.call(self.chen, "confirm_organization_type", grp=self.joint, organization_type="enterprise")
+            self.graph = Graph(self.graph.root, lambda: self.now)
+        row = next(r for r in self.call(self.alex, "memberships") if r["grp"] == self.joint)
+        self.assertEqual((row["kind"], row["organization_type"], row["structure_kind"]),
+                         ("joint", "enterprise", "joint"))
+        self.assertIs(row["needs_confirmation"], False)
+        with self.assertRaises(ValueError):
+            self.call(self.chen, "confirm_organization_type", grp=self.joint, organization_type="family")
+        with self.graph.transaction() as db:
+            self.assertEqual(snapshot(db), before)
+
+    def test_explicit_classification_and_joint_links(self):
+        for structure in ("department", "project", "joint"):
+            grp = self.call(self.chen, "create_group", name="公共项目", organization_type="government",
+                            structure_kind=structure)
+            row = next(r for r in self.call(self.chen, "memberships") if r["grp"] == grp)
+            self.assertEqual((row["organization_type"], row["structure_kind"]), ("government", structure))
+            self.assertFalse(row["needs_confirmation"])
+            if structure == "joint":
+                link = self.call(self.bo, "offer_link", source=self.family, target=grp)
+                self.call(self.chen, "accept_link", link=link)
+            else:
+                with self.assertRaises(ValueError):
+                    self.call(self.bo, "offer_link", source=self.family, target=grp)
+        for fields in ({"organization_type": "government"}, {"structure_kind": "joint"},
+                       {"organization_type": "unknown", "structure_kind": "project"},
+                       {"kind": "family", "organization_type": "enterprise", "structure_kind": "joint"}):
+            with self.assertRaises(ValueError):
+                self.call(self.bo, "create_group", name="无效", **fields)
+
+    def test_audit_failure_rolls_back_and_retry_is_idempotent(self):
+        before = self.graph.verify_governance_history(self.joint)
+        with self.graph.transaction() as db:
+            db.execute("""CREATE TRIGGER fail_audit BEFORE INSERT ON governance_events
+                BEGIN SELECT RAISE(ABORT,'audit unavailable'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.call(self.chen, "confirm_organization_type", grp=self.joint, organization_type="family")
+        with self.graph.transaction() as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT organization_type,needs_confirmation FROM group_profiles WHERE grp=?",
+                (self.joint,)).fetchone()), ("other", 1))
+            db.execute("DROP TRIGGER fail_audit")
+        self.assertEqual(self.graph.verify_governance_history(self.joint), before)
+        for _ in range(2):
+            self.call(self.chen, "confirm_organization_type", grp=self.joint, organization_type="family")
+        self.assertEqual(self.graph.verify_governance_history(self.joint)["events"], before["events"] + 1)
+
+    def test_audit_is_scoped_and_excludes_text_and_bearer(self):
+        before = self.graph.verify_governance_history(self.company)
+        self.call(self.bo, "set_titles", grp=self.family, person=self.alex["person"], titles=["敏感职务名称"])
+        self.call(self.bo, "remove", grp=self.family, person=self.alex["person"])
+        with self.graph.transaction() as db:
+            events = [dict(r) for r in db.execute(
+                "SELECT * FROM governance_events WHERE grp=? ORDER BY seq", (self.family,))]
+        payloads = [json.loads(r["payload"]) for r in events]
+        self.assertEqual([p["action"] for p in payloads[-2:]], ["titles-changed", "memberships-revoked"])
+        self.assertEqual(payloads[-1]["details"]["memberships"], [self.a])
+        for raw in ("敏感职务名称", self.bo["token"]):
+            self.assertNotIn(raw, str(events))
+        self.assertEqual(self.graph.verify_governance_history(self.company), before)
+        self.assertEqual(self.graph.verify_governance_history(self.family)["events"], len(events))
+        with self.graph.transaction() as db:
+            db.execute("UPDATE governance_events SET payload='{}' WHERE grp=? AND seq=1", (self.family,))
+        with self.assertRaisesRegex(ValueError, "invalid governance history"):
+            self.graph.verify_governance_history(self.family)
+        self.assertEqual(self.graph.verify_governance_history(self.company), before)
+
+    def test_audit_cli_after_archive_and_missing_store(self):
+        self.call(self.bo, "archive_group", grp=self.family)
+        expected = self.graph.verify_governance_history(self.family)
+        cli = [sys.executable, str(Path(__file__).with_name("local.py"))]
+        args = ["verify-audit", "--group", self.family]
+        result = subprocess.run(cli + [str(self.graph.root)] + args, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), expected)
+        missing = self.root / "absent"
+        result = subprocess.run(cli + [str(missing)] + args, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(missing.exists())
 
     def test_end_to_end_with_private_core_and_old_session(self):
         private = Service(self.root / "personal", enable_semantic=False)

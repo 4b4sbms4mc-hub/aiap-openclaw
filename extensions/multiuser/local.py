@@ -11,9 +11,19 @@ from graph import Graph
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory")
-    parser.add_argument("mode", choices=["register", "serve"])
+    parser.add_argument("mode", choices=["register", "serve", "verify-audit"])
+    parser.add_argument("--group", help="group ID for verify-audit")
     args = parser.parse_args()
+    if (args.mode == "verify-audit") != bool(args.group):
+        parser.error("--group is required only for verify-audit")
     os.umask(0o077)
+    if args.mode == "verify-audit":
+        try:
+            summary = Graph.verify_governance_file(args.directory, args.group)
+        except (sqlite3.Error, ValueError) as error:
+            parser.exit(1, f"audit verification failed: {error}\n")
+        print(json.dumps(summary))
+        return
     graph = Graph(args.directory)
     if args.mode == "register":
         print(json.dumps(graph.register()))

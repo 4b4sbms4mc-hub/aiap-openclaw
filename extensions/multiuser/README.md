@@ -31,11 +31,27 @@ register 由本机操作员执行一次，返回新成员编号及其私密凭�
     {"token":"<审批人凭据>","operation":"decide","params":{"grp":"<家庭编号>","delta":"<提案编号>","approve":true}}
     {"token":"<成员凭据>","operation":"search","params":{"grp":"<家庭编号>","query":"例会"}}
 
+## 组织类型和结构
+
+创建群组时可分别指定组织类型和结构。例如，为政府机构创建项目组：
+
+    {"token":"<成员凭据>","operation":"create_group","params":{"name":"档案数字化","organization_type":"government","structure_kind":"project"}}
+
+组织类型支持 enterprise、family、government、other。结构支持 independent、department、team、project、joint。只有 joint 结构可接收协作邀请。成员用 memberships 查看两项分类。分类本身不授予权限。
+
+旧客户端仍可单独传 kind。升级时 family 与 enterprise 映射为对应类型的独立组织，team 与 joint 映射为 other 并标记 needs_confirmation。有效的本组管理员可调用 confirm_organization_type(grp, organization_type) 确认一次，重复提交相同结果可安全重试。旧记录保留原 kind；新结构没有旧枚举可表示时，memberships 中的 kind 为 null。首次升级前先退出旧版宿主进程。
+
 ## 成员和联合组
 
 创建者初始拥有本组管理及审批权。普通成员可读和提案。admin 可以邀请、移除成员和管理协作。reviewer 可以审批其他成员的提案。授予 reviewer 需要同时具备本组管理和审批权。移除成员会撤销该成员在本组的全部授权和待接受邀请，且需要保留至少一名永久管理员。
 
 家庭管理员使用 offer_link(source,target) 发起协作，联合组管理员使用 accept_link(link) 接受。每个家庭管理员随后可在自己的家庭内选择成员，用 invite(grp,person,parent,link) 发出关联到该人原成员资格的委派。受邀者接受后获得联合组普通成员资格。memberships 返回本人当前有效的成员关系编号。期限 ends 使用 UTC Unix 秒。任一参与方管理员均可 withdraw_link(grp,link)。撤权后的下一次请求会复核整条授权链，保留其他独立授权。退出后重新加入产生新的成员关系编号。已发布的记忆归群组所有。
+
+## 本地治理审计
+
+群组分类、成员邀请与接受、撤权、职务变更、直接关系、协作、管理权交接和群组归档的显式操作与治理事件在同一个 SQLite 事务提交。每个群组有独立的事件序号和摘要链。事件只记录操作所需的主体、目标、时间及相关编号，职务原文、记忆正文及令牌不入账。旧库从升级后的操作开始留痕。
+
+可信宿主可运行只读命令 `python local.py /path/to/group-store verify-audit --group <群组编号>`，也可通过 Python 的 `Graph.verify_governance_history(grp)` 核验本地现存事件的连续性并取得条数和末项摘要。该检查仅覆盖现存链内部的一致性，识别整库回滚或末尾截断还需要独立保存的检查点。当前审计记录显式治理动作；自动到期、由一次动作连带失效的访问路径及 OA 回执尚无逐项事件。
 
 ## 管理权交接与群组归档
 

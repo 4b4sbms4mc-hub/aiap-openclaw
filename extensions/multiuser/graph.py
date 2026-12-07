@@ -1,5 +1,6 @@
 """Local multi-user service. Its private data directory belongs to the trusted host."""
 import hashlib
+import json
 import secrets
 import sqlite3
 import unicodedata
@@ -15,6 +16,14 @@ SPACE = "space:general"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY, name TEXT, kind TEXT, ends INTEGER);
+CREATE TABLE IF NOT EXISTS group_profiles(
+    grp TEXT PRIMARY KEY REFERENCES groups(id),
+    organization_type TEXT NOT NULL CHECK(organization_type IN ('enterprise','family','government','other')),
+    structure_kind TEXT NOT NULL CHECK(structure_kind IN ('independent','department','team','project','joint')),
+    needs_confirmation INTEGER NOT NULL CHECK(needs_confirmation IN (0,1)));
+CREATE TABLE IF NOT EXISTS governance_events(
+    grp TEXT NOT NULL, seq INTEGER NOT NULL, previous TEXT NOT NULL, payload TEXT NOT NULL,
+    digest TEXT NOT NULL, PRIMARY KEY(grp,seq));
 CREATE TABLE IF NOT EXISTS archives(grp TEXT PRIMARY KEY, archived_by TEXT NOT NULL, archived_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS handovers(id TEXT PRIMARY KEY, giver TEXT NOT NULL, recipient TEXT NOT NULL,
     role TEXT NOT NULL, state TEXT NOT NULL);
@@ -41,7 +50,15 @@ RELATIONS = {"parent_of": ("child_of", True), "child_of": ("parent_of", False),
              "manager_of": ("reports_to", True), "reports_to": ("manager_of", False),
              "spouse_of": ("spouse_of", True)}
 ROLES = {"member", "reviewer", "admin"}
-OPERATIONS = {"create_group", "invite", "accept", "remove", "offer_link", "accept_link",
+LEGACY_PROFILES = {
+    "enterprise": ("enterprise", "independent", False),
+    "family": ("family", "independent", False),
+    "team": ("other", "team", True),
+    "joint": ("other", "joint", True),
+}
+ORGANIZATION_TYPES = ("enterprise", "family", "government", "other")
+STRUCTURES = ("independent", "department", "team", "project", "joint")
+OPERATIONS = {"create_group", "confirm_organization_type", "invite", "accept", "remove", "offer_link", "accept_link",
               "offer_handover", "accept_handover", "cancel_handover", "archive_group",
               "set_titles", "member_directory", "member_profile", "offer_relation", "confirm_relation", "withdraw_relation",
               "withdraw_link", "propose", "pending", "review", "decide", "search", "memberships"}
@@ -54,6 +71,12 @@ def ident():
 def require(ok, message="permission denied"):
     if not ok:
         raise ValueError(message)
+
+
+def event_digest(grp, seq, previous, payload):
+    record = json.dumps(["aiap-governance-v1", grp, seq, previous, payload], separators=(",", ":"),
+                        ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(record).hexdigest()
 
 
 def label(value):
@@ -71,6 +94,12 @@ class Graph:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         with closing(self.connect()) as db:
             db.executescript(SCHEMA)
+        with self.transaction() as db:
+            missing = db.execute("""SELECT g.id, g.kind FROM groups g LEFT JOIN group_profiles p
+                ON p.grp=g.id WHERE p.grp IS NULL""")
+            for grp, kind in missing.fetchall():
+                require(kind in LEGACY_PROFILES, "unknown legacy group classification")
+                db.execute("INSERT INTO group_profiles VALUES(?,?,?,?)", (grp, *LEGACY_PROFILES[kind]))
 
     def connect(self):
         db = sqlite3.connect(self.root / "memberships.sqlite", timeout=10)
@@ -82,6 +111,26 @@ class Graph:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+
+    def verify_governance_history(self, grp):
+        """Trusted host check of the locally retained chain, including archived groups."""
+        return self.verify_governance_file(self.root, grp)
+
+    @staticmethod
+    def verify_governance_file(directory, grp):
+        previous, count = "", 0
+        uri = (Path(directory) / "memberships.sqlite").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            require(db.execute("SELECT 1 FROM groups WHERE id=?", (grp,)).fetchone(), "unknown group")
+            for row in db.execute("SELECT * FROM governance_events WHERE grp=? ORDER BY seq", (grp,)):
+                count += 1
+                expected = event_digest(grp, count, previous, row["payload"])
+                require(row["seq"] == count and row["previous"] == previous and row["digest"] == expected,
+                        "invalid governance history")
+                previous = expected
+        return {"events": count, "head": previous}
 
     def register(self):
         """Trusted local provisioning. Only the caller receives the bearer secret."""
@@ -109,6 +158,15 @@ class Request:
         row = self.db.execute(sql, args).fetchone()
         require(row)
         return row
+
+    def record(self, grp, action, **details):
+        head = self.db.execute("SELECT seq,digest FROM governance_events WHERE grp=? ORDER BY seq DESC LIMIT 1",
+                               (grp,)).fetchone()
+        seq, previous = (head["seq"] + 1, head["digest"]) if head else (1, "")
+        payload = json.dumps({"action": action, "actor": self.actor, "at": self.now, "details": details},
+                             sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.db.execute("INSERT INTO governance_events(grp,seq,previous,payload,digest) VALUES(?,?,?,?,?)",
+                        (grp, seq, previous, payload, event_digest(grp, seq, previous, payload)))
 
     def deadline(self, ends):
         require(ends is None or type(ends) is int and ends > self.now, "invalid expiry")
@@ -166,12 +224,15 @@ class Request:
                         (grp, person, person))
 
     def set_titles(self, grp, person, titles):
-        self.access(grp, "admin")
+        authority = self.access(grp, "admin")
         require(self.member_active(grp, person))
         require(isinstance(titles, list) and len(titles) <= 32, "invalid titles")
         names = sorted({label(title) for title in titles})
+        if names == self.titles(grp, person):
+            return names
         self.db.execute("DELETE FROM titles WHERE grp=? AND person=?", (grp, person))
         self.db.executemany("INSERT INTO titles VALUES(?,?,?)", [(grp, person, title) for title in names])
+        self.record(grp, "titles-changed", person=person, authority=authority)
         return names
 
     def offer_relation(self, grp, other, kind, my_label="", other_label=""):
@@ -193,6 +254,7 @@ class Request:
         key = ident()
         self.db.execute("INSERT INTO direct_relations VALUES(?,?,?,?,?,?,?,?,0)",
                         (key, grp, kind, first, second, left, right, self.actor))
+        self.record(grp, "relation-offered", relation=key)
         return key
 
     def confirm_relation(self, grp, relation):
@@ -200,13 +262,17 @@ class Request:
         row = self.one("""SELECT * FROM direct_relations WHERE grp=? AND id=?
             AND ? IN (first,second) AND proposer<>?""", grp, relation, self.actor, self.actor)
         require(self.member_active(grp, row["proposer"]))
-        self.db.execute("UPDATE direct_relations SET confirmed=1 WHERE id=?", (relation,))
+        if not row["confirmed"]:
+            self.db.execute("UPDATE direct_relations SET confirmed=1 WHERE id=?", (relation,))
+            self.record(grp, "relation-confirmed", relation=relation)
         return relation
 
     def withdraw_relation(self, grp, relation):
         self.access(grp)
-        self.db.execute("DELETE FROM direct_relations WHERE grp=? AND id=? AND ? IN (first,second)",
-                        (grp, relation, self.actor))
+        deleted = self.db.execute("DELETE FROM direct_relations WHERE grp=? AND id=? AND ? IN (first,second)",
+                                  (grp, relation, self.actor))
+        if deleted.rowcount:
+            self.record(grp, "relation-withdrawn", relation=relation)
 
     def member_profile(self, grp, person=None):
         self.access(grp)
@@ -230,19 +296,48 @@ class Request:
                                               (grp, person))]
 
     def memberships(self):
-        return [dict(row, titles=self.titles(row["grp"], self.actor)) for row in self.db.execute("""SELECT m.id,m.grp,m.role,g.kind,g.name
-            FROM memberships m JOIN groups g ON g.id=m.grp WHERE m.person=?""", (self.actor,))
+        return [dict(row, needs_confirmation=bool(row["needs_confirmation"]), titles=self.titles(row["grp"], self.actor)) for row in self.db.execute("""SELECT m.id,m.grp,m.role,g.kind,g.name,
+            p.organization_type,p.structure_kind,p.needs_confirmation
+            FROM memberships m JOIN groups g ON g.id=m.grp JOIN group_profiles p ON p.grp=g.id WHERE m.person=?""", (self.actor,))
                 if self.live(row["id"])]
 
-    def create_group(self, name, kind, ends=None):
-        require(kind in ("family", "enterprise", "team", "joint") and isinstance(name, str)
-                and 0 < len(name.strip()) <= 120, "invalid group")
+    def create_group(self, name, kind=None, ends=None, *, organization_type=None, structure_kind=None):
+        require(isinstance(name, str) and 0 < len(name.strip()) <= 120, "invalid group name")
+        if kind is not None:
+            require(isinstance(kind, str) and kind in LEGACY_PROFILES and
+                    organization_type is None and structure_kind is None, "invalid legacy group classification")
+            organization_type, structure_kind, pending = LEGACY_PROFILES[kind]
+        else:
+            require(organization_type in ORGANIZATION_TYPES and structure_kind in STRUCTURES,
+                    "invalid group classification")
+            pending = False
+            if structure_kind in ("joint", "team"):
+                kind = structure_kind
+            elif structure_kind == "independent" and organization_type in ("enterprise", "family"):
+                kind = organization_type
         grp = ident()
-        self.db.execute("INSERT INTO groups VALUES(?,?,?,?)", (grp, name.strip(), kind, self.deadline(ends)))
+        self.db.execute("INSERT INTO groups(id,name,kind,ends) VALUES(?,?,?,?)",
+                        (grp, name.strip(), kind, self.deadline(ends)))
+        self.db.execute("INSERT INTO group_profiles VALUES(?,?,?,?)",
+                        (grp, organization_type, structure_kind, pending))
         self.db.execute("INSERT INTO memberships VALUES(?,?,?,'founder','active',NULL,NULL,NULL,NULL)",
                         (ident(), self.actor, grp))
+        self.record(grp, "group-created", organization_type=organization_type, structure_kind=structure_kind,
+                    needs_confirmation=pending)
         Service(self.graph.root / grp, clock=self.graph.clock, enable_semantic=False).initialize()
         return grp
+
+    def confirm_organization_type(self, grp, organization_type):
+        authority = self.access(grp, "admin")
+        require(organization_type in ORGANIZATION_TYPES, "invalid organization type")
+        row = self.one("SELECT organization_type, needs_confirmation FROM group_profiles WHERE grp=?", grp)
+        require(row["needs_confirmation"] or row["organization_type"] == organization_type,
+                "organization type already confirmed")
+        if row["needs_confirmation"]:
+            self.db.execute("UPDATE group_profiles SET organization_type=?, needs_confirmation=0 WHERE grp=?",
+                            (organization_type, grp))
+            self.record(grp, "organization-type-confirmed", organization_type=organization_type, authority=authority)
+        return {"group": grp, "organization_type": organization_type, "needs_confirmation": False}
 
     def invite(self, grp, person, role="member", ends=None, parent=None, link=None):
         require(role in ROLES and person != self.actor)
@@ -261,6 +356,8 @@ class Request:
         edge = ident()
         self.db.execute("INSERT INTO memberships VALUES(?,?,?,?,'invited',?,?,?,?)",
                         (edge, person, grp, role, self.deadline(ends), issuer, parent, link))
+        self.record(grp, "membership-invited", membership=edge, person=person, role=role, ends=ends,
+                    authority=issuer, parent=parent, link=link)
         return edge
 
     def accept(self, edge):
@@ -274,6 +371,7 @@ class Request:
             self.clear_profile(m["grp"], self.actor)
         self.db.execute("UPDATE memberships SET state='active' WHERE id=?", (edge,))
         require(self.live(edge))  # transaction rolls back on expired or withdrawn invitations
+        self.record(m["grp"], "membership-accepted", membership=edge, authority=m["inviter_edge"])
         return edge
 
     def offer_handover(self, grp, recipient):
@@ -290,13 +388,15 @@ class Request:
         key = ident()
         self.db.execute("INSERT INTO handovers VALUES(?,?,?,?,'offered')",
                         (key, giver, recipient, sender["role"]))
+        self.record(grp, "handover-offered", handover=key, giver=giver, recipient=recipient, role=sender["role"])
         return key
 
     def cancel_handover(self, handover):
         offer = self.one("SELECT * FROM handovers WHERE id=? AND state='offered'", handover)
-        self.one("SELECT id FROM memberships WHERE id=? AND person=?", offer["giver"], self.actor)
+        giver = self.one("SELECT grp FROM memberships WHERE id=? AND person=?", offer["giver"], self.actor)
         require(self.live(offer["giver"]))
         self.db.execute("UPDATE handovers SET state='cancelled' WHERE id=?", (handover,))
+        self.record(giver["grp"], "handover-cancelled", handover=handover)
 
     def accept_handover(self, handover):
         offer = self.one("SELECT * FROM handovers WHERE id=?", handover)
@@ -317,6 +417,7 @@ class Request:
                         (offer["giver"],))
         self.db.execute("UPDATE handovers SET state='cancelled' WHERE giver=? AND state='offered'", (target["id"],))
         self.db.execute("UPDATE handovers SET state='accepted' WHERE id=?", (handover,))
+        self.record(target["grp"], "handover-accepted", handover=handover, giver=offer["giver"], recipient=target["id"])
         return {"status": "accepted", "group": target["grp"]}
 
     def archive_group(self, grp):
@@ -324,43 +425,52 @@ class Request:
         if previous:
             require(previous[0] == self.actor)
         else:
-            self.access(grp, "admin")
+            authority = self.access(grp, "admin")
             self.db.execute("INSERT INTO archives VALUES(?,?,?)", (grp, self.actor, self.now))
             self.db.execute("UPDATE memberships SET state='revoked' WHERE grp=?", (grp,))
             self.db.execute("UPDATE links SET state='revoked' WHERE source=? OR target=?", (grp, grp))
+            self.record(grp, "group-archived", authority=authority)
         return {"status": "archived", "group": grp}
 
     def remove(self, grp, person):
-        if person != self.actor:
-            self.access(grp, "admin")
-        else:
-            self.access(grp)
+        authority = self.access(grp, "admin" if person != self.actor else None)
         # A permanent direct administrator must remain after removal.
         remaining = self.db.execute("""SELECT id FROM memberships WHERE grp=? AND person<>?
             AND role IN ('founder','admin') AND ends IS NULL AND parent IS NULL""", (grp, person))
         require(any(self.live(r[0]) for r in remaining), "handover required")
-        self.db.execute("UPDATE memberships SET state='revoked' WHERE grp=? AND person=?", (grp, person))
+        edges = [row[0] for row in self.db.execute("""SELECT id FROM memberships
+            WHERE grp=? AND person=? AND state<>'revoked' ORDER BY id""", (grp, person))]
+        if edges:
+            self.db.execute("UPDATE memberships SET state='revoked' WHERE grp=? AND person=?", (grp, person))
+            self.record(grp, "memberships-revoked", person=person, memberships=edges, authority=authority)
         self.clear_profile(grp, person)
 
     def offer_link(self, source, target):
         issuer = self.access(source, "admin")
         require(source != target)
-        self.one("""SELECT id FROM groups WHERE id=? AND kind='joint' AND (ends IS NULL OR ends>?)
+        self.one("""SELECT groups.id FROM groups JOIN group_profiles p ON p.grp=groups.id
+            WHERE groups.id=? AND p.structure_kind='joint' AND (ends IS NULL OR ends>?)
             AND NOT EXISTS (SELECT 1 FROM archives WHERE grp=groups.id)""", target, self.now)
         key = ident()
         self.db.execute("INSERT INTO links VALUES(?,?,?,?,'offered')", (key, source, target, issuer))
+        self.record(source, "link-offered", link=key, target=target, authority=issuer)
         return key
 
     def accept_link(self, link):
         row = self.one("SELECT * FROM links WHERE id=? AND state='offered'", link)
-        self.access(row["target"], "admin")
+        authority = self.access(row["target"], "admin")
         require(self.live(row["offered_by"]))
         self.db.execute("UPDATE links SET state='active' WHERE id=?", (link,))
+        for grp in (row["source"], row["target"]):
+            self.record(grp, "link-accepted", link=link, source=row["source"], target=row["target"], authority=authority)
 
     def withdraw_link(self, grp, link):
-        self.access(grp, "admin")
-        self.one("SELECT id FROM links WHERE id=? AND (source=? OR target=?)", link, grp, grp)
-        self.db.execute("UPDATE links SET state='revoked' WHERE id=?", (link,))
+        authority = self.access(grp, "admin")
+        row = self.one("SELECT * FROM links WHERE id=? AND (source=? OR target=?)", link, grp, grp)
+        if row["state"] != "revoked":
+            self.db.execute("UPDATE links SET state='revoked' WHERE id=?", (link,))
+            for affected in (row["source"], row["target"]):
+                self.record(affected, "link-withdrawn", link=link, authority=authority)
 
     def core(self, grp, role=None):
         edge = self.access(grp, role)
