@@ -8,13 +8,18 @@ from pathlib import Path
 
 from aiap_core.contracts import Fault
 from graph import Graph
+from runtime_pairing import dispatch
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory")
     modes = parser.add_subparsers(dest="mode", required=True)
-    for name in ("register", "serve", "preview-credential-upgrade"):
+    for name in ("register", "serve", "serve-runtime", "preview-credential-upgrade"):
         modes.add_parser(name)
+    pair = modes.add_parser("pair-runtime")
+    pair.add_argument("--membership", required=True)
+    pair.add_argument("--public-key", required=True)
+    modes.add_parser("revoke-runtime").add_argument("--pairing", required=True)
     modes.add_parser("verify-audit").add_argument("--group", required=True)
     for name in ("list-credentials", "issue-credential", "rotate-credential", "revoke-credential"):
         command = modes.add_parser(name)
@@ -49,10 +54,14 @@ def main():
     if args.mode not in ("register", "serve") and not (Path(args.directory) / "memberships.sqlite").is_file():
         parser.exit(1, "member store not found\n")
     graph = Graph(args.directory)
-    if args.mode != "serve":
+    if args.mode not in ("serve", "serve-runtime"):
         try:
             if args.mode == "register":
                 result = graph.register()
+            elif args.mode == "pair-runtime":
+                result = graph.pair_runtime(args.membership, args.public_key)
+            elif args.mode == "revoke-runtime":
+                result = graph.revoke_runtime(args.pairing)
             elif args.mode == "issue-credential":
                 result = graph.issue_credential(args.person, args.slot)
             elif args.mode == "rotate-credential":
@@ -68,7 +77,10 @@ def main():
     for line in sys.stdin:
         try:
             request = json.loads(line)
-            result = graph.call(request["token"], request["operation"], **request.get("params", {}))
+            if args.mode == "serve-runtime":
+                result = dispatch(graph, request)
+            else:
+                result = graph.call(request["token"], request["operation"], **request.get("params", {}))
             response = {"ok": True, "result": result}
         except (ValueError, KeyError, TypeError, sqlite3.IntegrityError, Fault):
             response = {"ok": False, "error": "denied or invalid request"}

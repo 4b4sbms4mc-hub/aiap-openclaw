@@ -10,6 +10,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import runtime_pairing
+
 from aiap_core.client import proposal
 from aiap_core.service import Service
 
@@ -117,7 +119,7 @@ class Graph:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         with closing(self.connect()) as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + runtime_pairing.SCHEMA)
         with self.transaction() as db:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(people)")}
             if "token_hash" in columns:
@@ -227,7 +229,32 @@ class Graph:
             n = db.execute("""UPDATE member_credentials SET revoked_at=?,token_hash=NULL
                 WHERE person=? AND revoked_at IS NULL AND (? OR id=?)""",
                 (int(self.clock().timestamp()), person, all_credentials, credential_id)).rowcount
-            return {"person": person, "revoked_count": n}
+            result = {"person": person, "revoked_count": n}
+            if all_credentials:
+                result["pairings_revoked"] = db.execute("""UPDATE runtime_pairings SET revoked_at=?,session=NULL,nonce=NULL
+                    WHERE revoked_at IS NULL AND membership IN (SELECT id FROM memberships WHERE person=?)""",
+                    (int(self.clock().timestamp()), person)).rowcount
+            return result
+
+    def pair_runtime(self, membership, public_key):
+        runtime_pairing.checked_hex(public_key, 32)
+        with self.transaction() as db:
+            row = db.execute("SELECT person,grp FROM memberships WHERE id=? AND parent IS NULL", (membership,)).fetchone()
+            require(row and Request(self, db, row["person"]).live(membership), "inactive direct membership")
+            existing = db.execute("SELECT id FROM runtime_pairings WHERE membership=? AND public_key=? AND revoked_at IS NULL",
+                                  (membership, public_key)).fetchone()
+            pairing = existing["id"] if existing else ident()
+            if not existing:
+                db.execute("INSERT INTO runtime_pairings(id,membership,public_key) VALUES(?,?,?)",
+                           (pairing, membership, public_key))
+            return {"pairing": pairing, "group": row["grp"], "membership": membership}
+
+    def revoke_runtime(self, pairing):
+        with self.transaction() as db:
+            require(db.execute("SELECT 1 FROM runtime_pairings WHERE id=?", (pairing,)).fetchone(), "unknown pairing")
+            changed = db.execute("""UPDATE runtime_pairings SET revoked_at=?,session=NULL,nonce=NULL
+                WHERE id=? AND revoked_at IS NULL""", (int(self.clock().timestamp()), pairing)).rowcount
+            return {"pairing": pairing, "revoked_count": changed}
 
     def list_credentials(self, person, *, after=None, limit=50):
         require(type(limit) is int and 1 <= limit <= 100, "invalid page size")

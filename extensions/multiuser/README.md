@@ -16,7 +16,7 @@
 
 使用安装了 aiap-core-service 1.1.0rc5 的 Python，从本目录执行：
 
-    python -m unittest -v test_graph
+    python -m unittest discover -v
     python local.py /path/to/private/new-group-store register
     python local.py /path/to/private/new-group-store serve
 
@@ -33,7 +33,7 @@ register 由本机操作员执行一次，返回成员编号、primary 凭据编
 
 ## 成员登录凭据（开发分支）
 
-本地宿主签发的成员 token 有效期为 **15 分钟**，每次 JSON Lines 请求都在治理事务开始时重新验证。成员编号长期保留；同一个人可同时持有多个具名凭据，例如 primary 和 desktop。slot 用作操作员区分客户端的标签，持有 token 即可使用对应成员身份。此阶段由可信宿主人工签发，独立 runtime 公钥绑定和自动换取短期会话仍待开发。
+本地宿主签发的成员 token 有效期为 **15 分钟**，每次 JSON Lines 请求都在治理事务开始时重新验证。成员编号长期保留；同一个人可同时持有多个具名凭据，例如 primary 和 desktop。slot 用作操作员区分客户端的标签，持有 token 即可使用对应成员身份。成员 bearer 由可信宿主人工签发。需要自动续期的共享空间只读客户端可使用下述独立 runtime 配对。
 
 | 宿主操作 | 命令（在本目录运行） |
 |---|---|
@@ -48,6 +48,24 @@ register 由本机操作员执行一次，返回成员编号、primary 凭据编
 升级前可运行 `python local.py <目录> preview-credential-upgrade`，只读查看成员数和待迁移令牌数。预览不启动过渡期；升级后用同一命令可查原有令牌的统一截止时间（UTC Unix 秒）。
 
 **从旧库升级**：先停止旧版 serve 和 register 进程。新版首次成功打开治理库时把旧 token 摘要迁入 primary，旧 token 从迁移时起再有效 15 分钟。list-credentials 中 source 为 legacy 的条目显示具体截止时间。重启不会延长期限；到期后可按原凭据编号轮换。如需提前结束过渡，可立即轮换或吊销。此升级改变治理库结构，旧版二进制不能继续使用升级后的库。
+
+## 本地 runtime 配对和按需续期（开发分支）
+
+可信宿主操作员先核对客户端的 Ed25519 公钥和目标企业或家庭的直接成员关系编号，然后执行以下命令。公钥参数使用 32 字节原始公钥的小写十六进制编码。命令输出的 pairing、group、membership 三个公开字段供客户端固定使用。
+
+    python local.py <目录> pair-runtime --membership <本次成员关系编号> --public-key <公钥>
+    python local.py <目录> serve-runtime
+    python local.py <目录> revoke-runtime --pairing <配对编号>
+
+由宿主运行 serve-runtime，将其 JSON Lines 输入输出交给已配对的客户端。客户端只需保管自己的私钥并接入这条通道；治理库和宿主管理命令由宿主账户控制。Python 集成可使用以下接口，其中 exchange 负责发送一行请求，成功时返回响应中的 result，失败时抛出异常。
+
+    from runtime_pairing import RuntimeClient
+    client = RuntimeClient(binding, private_key.sign, exchange)
+    result = client.search("项目进度")
+
+每个 RuntimeClient 串行使用。客户端在首次检索或会话距到期不足 10 秒时，按需完成新的签名挑战。挑战有效 60 秒且仅能成功兑换一次；同一配对的新会话替换旧会话。每次检索也须签名，覆盖配对、组织、本次任职、会话、递增序号及查询内容。可从客户端密钥库提供 sign 回调。此版本仅支持本次任职所在组 general 空间的检索，工作区、提案、审批及管理入口未向 runtime 开放。
+
+宿主撤销配对后，当前会话的下一次检索和后续续期均失效。成员离开该组或任职到期也会停止访问，重新入职须按新任职编号重新配对。成员 bearer 到期或单份轮换与该配对独立；对成员执行 revoke-credential --all 会同时撤销其全部 runtime 配对。该协议提供持钥证明，设备完整性以及 DSH/Codex 产品端接线仍需另行实现。
 
 ## 组织类型和结构
 
