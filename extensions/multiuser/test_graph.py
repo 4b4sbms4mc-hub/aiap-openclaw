@@ -158,6 +158,27 @@ class MultiuserTests(unittest.TestCase):
         rows = operator("list-credentials", "--person", member)["credentials"]
         self.assertTrue(all(r["status"] == "revoked" for r in rows))
 
+    def test_upgrade_preview_does_not_start_grace_or_create_store(self):
+        directory = self.root / "preview-only"
+        db_file = directory / "memberships.sqlite"
+        cli = [sys.executable, str(Path(__file__).with_name("local.py")), str(directory), "preview-credential-upgrade"]
+        self.assertNotEqual(subprocess.run(cli, capture_output=True).returncode, 0)
+        self.assertFalse(directory.exists())
+        directory.mkdir()
+        with sqlite3.connect(db_file) as db:
+            db.execute("CREATE TABLE people(id TEXT PRIMARY KEY,token_hash TEXT UNIQUE NOT NULL)")
+            db.execute("INSERT INTO people VALUES('old',?)", (hashlib.sha256(b"synthetic").hexdigest(),))
+        before = db_file.read_bytes()
+        result = json.loads(subprocess.run(cli, capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(result, {"schema": "legacy", "member_count": 1, "tokens_to_migrate": 1,
+                                  "grace_seconds": 900, "legacy_expires_at": None})
+        self.assertEqual(db_file.read_bytes(), before)
+        graph = Graph(directory, lambda: self.now)
+        cutoff = graph.list_credentials("old")["credentials"][0]["expires_at"]
+        status = graph.preview_credential_upgrade(directory)
+        self.assertEqual((status["schema"], status["tokens_to_migrate"], status["legacy_expires_at"]),
+                         ("current", 0, cutoff))
+
     def test_failed_legacy_migration_keeps_original_identity_and_retries_once(self):
         directory = self.root / "legacy-retry"
         directory.mkdir()

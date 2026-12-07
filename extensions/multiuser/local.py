@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory")
     modes = parser.add_subparsers(dest="mode", required=True)
-    for name in ("register", "serve"):
+    for name in ("register", "serve", "preview-credential-upgrade"):
         modes.add_parser(name)
     modes.add_parser("verify-audit").add_argument("--group", required=True)
     for name in ("list-credentials", "issue-credential", "rotate-credential", "revoke-credential"):
@@ -32,6 +32,13 @@ def main():
             target.add_argument("--all", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.mode == "preview-credential-upgrade":
+        try:
+            summary = Graph.preview_credential_upgrade(args.directory)
+        except (sqlite3.Error, ValueError) as error:
+            parser.exit(1, f"credential upgrade preview failed: {error}\n")
+        print(json.dumps(summary))
+        return
     if args.mode == "verify-audit":
         try:
             summary = Graph.verify_governance_file(args.directory, args.group)

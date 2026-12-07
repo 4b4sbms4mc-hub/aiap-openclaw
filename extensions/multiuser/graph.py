@@ -149,6 +149,23 @@ class Graph:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    @staticmethod
+    def preview_credential_upgrade(directory):
+        """Inspect a store before Graph initialization can start the legacy cutoff."""
+        uri = (Path(directory) / "memberships.sqlite").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("BEGIN")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(people)")}
+            require(columns in ({"id", "token_hash"}, {"id"}), "unknown member schema")
+            members = db.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+            if "token_hash" in columns:
+                return {"schema": "legacy", "member_count": members, "tokens_to_migrate": members,
+                        "grace_seconds": MEMBER_TOKEN_TTL, "legacy_expires_at": None}
+            count, expires = db.execute("""SELECT COUNT(*), MAX(expires_at) FROM member_credentials
+                WHERE source='legacy'""").fetchone()
+            return {"schema": "current", "member_count": members, "tokens_to_migrate": 0,
+                    "migrated_legacy_count": count, "legacy_expires_at": expires}
+
     def verify_governance_history(self, grp):
         """Trusted host check of the locally retained chain, including archived groups."""
         return self.verify_governance_file(self.root, grp)
